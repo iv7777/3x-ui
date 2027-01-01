@@ -16,8 +16,10 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/dbtest"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/sub"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/crypto"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/locale"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
@@ -190,5 +192,150 @@ func TestClientQueryAliasTokenScopes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestClientGetMatchesSubIdAndTgIdPayloadShape(t *testing.T) {
+	dbtest.InitDB(t, filepath.Join(t.TempDir(), "client_payload_parity.db"))
+	db := database.GetDB()
+
+	rec := model.ClientRecord{
+		Email:  "ParityUser@example.com",
+		SubID:  "parity-sub-1",
+		TgID:   99887766,
+		UUID:   "11111111-2222-4333-8444-555555555555",
+		Enable: true,
+	}
+	if err := db.Create(&rec).Error; err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	vless := model.Inbound{Tag: "p-vless", Port: 25001, Protocol: model.VLESS, Settings: `{"clients":[]}`}
+	wg := model.Inbound{
+		Tag:      "p-wg",
+		Port:     25002,
+		Protocol: model.WireGuard,
+		Settings: `{"secretKey":"k","clients":[{"email":"parityuser@example.com","allowedIPs":["10.9.0.2/32"]}]}`,
+	}
+	if err := db.Create(&vless).Error; err != nil {
+		t.Fatalf("create vless: %v", err)
+	}
+	if err := db.Create(&wg).Error; err != nil {
+		t.Fatalf("create wg: %v", err)
+	}
+	if err := db.Create(&model.ClientInbound{ClientId: rec.Id, InboundId: vless.Id, FlowOverride: "xtls-rprx-vision"}).Error; err != nil {
+		t.Fatalf("link vless: %v", err)
+	}
+	if err := db.Create(&model.ClientInbound{ClientId: rec.Id, InboundId: wg.Id}).Error; err != nil {
+		t.Fatalf("link wg: %v", err)
+	}
+	if err := db.Create(&model.ClientExternalLink{ClientId: rec.Id, Kind: "link", Value: "vless://a@b:443", SortIndex: 1}).Error; err != nil {
+		t.Fatalf("create ext link: %v", err)
+	}
+	if err := db.Create(&xray.ClientTraffic{Email: rec.Email, Up: 400, Down: 600}).Error; err != nil {
+		t.Fatalf("create traffic: %v", err)
+	}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("I18n", func(_ locale.I18nType, key string, _ ...string) string { return key })
+		c.Next()
+	})
+	NewClientController(router.Group("/panel/api/clients"))
+
+	fetch := func(path string) json.RawMessage {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, body = %s", path, w.Code, w.Body.String())
+		}
+		var env struct {
+			Success bool            `json:"success"`
+			Obj     json.RawMessage `json:"obj"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || !env.Success {
+			t.Fatalf("GET %s unexpected envelope: %s", path, w.Body.String())
+		}
+		return env.Obj
+	}
+
+	singleRaw := fetch("/panel/api/clients/get/" + url.PathEscape(rec.Email))
+	subRaw := fetch("/panel/api/clients/get/subId/" + rec.SubID)
+	tgRaw := fetch("/panel/api/clients/get/tgId/99887766")
+
+	var singleObj map[string]any
+	if err := json.Unmarshal(singleRaw, &singleObj); err != nil {
+		t.Fatalf("unmarshal single: %v", err)
+	}
+	var subList, tgList []map[string]any
+	if err := json.Unmarshal(subRaw, &subList); err != nil || len(subList) != 1 {
+		t.Fatalf("unmarshal subId list = (%v, %v)", subList, err)
+	}
+	if err := json.Unmarshal(tgRaw, &tgList); err != nil || len(tgList) != 1 {
+		t.Fatalf("unmarshal tgId list = (%v, %v)", tgList, err)
+	}
+
+	if !reflect.DeepEqual(singleObj, subList[0]) {
+		t.Fatalf("/get payload differs from /get/subId:\nget:   %s\nsubId: %s", singleRaw, subRaw)
+	}
+	if !reflect.DeepEqual(singleObj, tgList[0]) {
+		t.Fatalf("/get payload differs from /get/tgId:\nget:  %s\ntgId: %s", singleRaw, tgRaw)
+	}
+	allowed, _ := singleObj["tunnelAllowedIPs"].(map[string]any)
+	if len(allowed) != 1 {
+		t.Fatalf("tunnelAllowedIPs = %v, want 1 case-insensitive match", singleObj["tunnelAllowedIPs"])
+	}
+}
+
+// TestClientGetListsItsTunnelEndpoints: the clients page builds the WireGuard configs from this answer, so
+// it must hold the host the rules of the client choose.
+func TestClientGetListsItsTunnelEndpoints(t *testing.T) {
+	dbtest.InitDB(t, filepath.Join(t.TempDir(), "client_tunnel_endpoints.db"))
+	db := database.GetDB()
+	service.RegisterSubLinkProvider(sub.NewLinkProvider())
+	t.Cleanup(func() { service.RegisterSubLinkProvider(nil) })
+
+	wg := model.Inbound{Tag: "wg", Port: 25002, Enable: true, Protocol: model.WireGuard, Settings: `{"secretKey":"k","clients":[]}`}
+	bare := model.Inbound{Tag: "bare", Port: 25003, Enable: true, Protocol: model.WireGuard, Settings: `{"secretKey":"k","clients":[]}`}
+	for _, inbound := range []*model.Inbound{&wg, &bare} {
+		if err := db.Create(inbound).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	own := model.Host{InboundId: wg.Id, GroupId: "own", Address: "own.example", Port: 443}
+	other := model.Host{InboundId: wg.Id, GroupId: "other", Address: "other.example"}
+	for _, host := range []*model.Host{&own, &other} {
+		if err := db.Create(host).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := model.ClientRecord{Email: "tunnel@example.com", SubID: "tunnel", Enable: true, ClientHostRuleIds: []int{own.Id}}
+	if err := db.Create(&rec).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{wg.Id, bare.Id} {
+		if err := db.Create(&model.ClientInbound{ClientId: rec.Id, InboundId: id}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("I18n", func(_ locale.I18nType, key string, _ ...string) string { return key })
+		c.Next()
+	})
+	NewClientController(router.Group("/panel/api/clients"))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/panel/api/clients/get/"+url.PathEscape(rec.Email), nil))
+	var answer struct {
+		Obj struct {
+			TunnelEndpoints map[int][]service.TunnelEndpoint `json:"tunnelEndpoints"`
+		} `json:"obj"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
+		t.Fatal(err)
+	}
+	want := map[int][]service.TunnelEndpoint{wg.Id: {{Dest: "own.example", Port: 443}}}
+	if !reflect.DeepEqual(answer.Obj.TunnelEndpoints, want) {
+		t.Fatalf("tunnelEndpoints = %v, want %v; body = %s", answer.Obj.TunnelEndpoints, want, w.Body.String())
 	}
 }

@@ -2,13 +2,16 @@ package controller
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/crypto"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec/nodepb"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/middleware"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
@@ -35,11 +38,13 @@ type updateUserForm struct {
 // "unchanged", so clearing needs its own signal — see #5724).
 type updateSettingForm struct {
 	entity.AllSetting
-	TwoFactorCode        string `json:"twoFactorCode" form:"twoFactorCode"`
-	ClearTgBotToken      bool   `json:"clearTgBotToken" form:"clearTgBotToken"`
-	ClearLdapPassword    bool   `json:"clearLdapPassword" form:"clearLdapPassword"`
-	ClearSmtpPassword    bool   `json:"clearSmtpPassword" form:"clearSmtpPassword"`
-	ClearDiscordBotToken bool   `json:"clearDiscordBotToken" form:"clearDiscordBotToken"`
+	TwoFactorCode         string `json:"twoFactorCode" form:"twoFactorCode"`
+	ClearTgBotToken       bool   `json:"clearTgBotToken" form:"clearTgBotToken"`
+	ClearLdapPassword     bool   `json:"clearLdapPassword" form:"clearLdapPassword"`
+	ClearSmtpPassword     bool   `json:"clearSmtpPassword" form:"clearSmtpPassword"`
+	ClearDiscordBotToken  bool   `json:"clearDiscordBotToken" form:"clearDiscordBotToken"`
+	ClearWechatWebhookURL bool   `json:"clearWechatWebhookURL" form:"clearWechatWebhookURL"`
+	ClearWechatToken      bool   `json:"clearWechatToken" form:"clearWechatToken"`
 }
 
 type validateRegexForm struct {
@@ -82,6 +87,7 @@ func (a *SettingController) initRouter(g *gin.RouterGroup) {
 	g.POST("/testTgBot", a.testTgBot)
 	g.POST("/tgBotCapabilities", a.tgBotCapabilities)
 	g.POST("/testDiscord", a.testDiscord)
+	g.POST("/testWechat", a.testWechat)
 }
 
 func (a *SettingController) validateRegex(c *gin.Context) {
@@ -152,10 +158,12 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 		}
 	}
 	err := a.settingService.UpdateAllSetting(allSetting, service.SecretClears{
-		TgBotToken:      form.ClearTgBotToken,
-		LdapPassword:    form.ClearLdapPassword,
-		SmtpPassword:    form.ClearSmtpPassword,
-		DiscordBotToken: form.ClearDiscordBotToken,
+		TgBotToken:       form.ClearTgBotToken,
+		LdapPassword:     form.ClearLdapPassword,
+		SmtpPassword:     form.ClearSmtpPassword,
+		DiscordBotToken:  form.ClearDiscordBotToken,
+		WechatWebhookURL: form.ClearWechatWebhookURL,
+		WechatToken:      form.ClearWechatToken,
 	})
 	if err == nil && twoFactorErr == nil && !oldTwoFactor && allSetting.TwoFactorEnable {
 		if bumpErr := a.userService.BumpLoginEpoch(); bumpErr != nil {
@@ -189,6 +197,9 @@ func (a *SettingController) updateSetting(c *gin.Context) {
 			reloadDiscordFunc()
 		}
 	}
+	if err == nil && reloadWechatFunc != nil {
+		reloadWechatFunc()
+	}
 	jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifySettings"), err)
 }
 
@@ -201,6 +212,10 @@ func (a *SettingController) updateUser(c *gin.Context) {
 		return
 	}
 	user := session.GetLoginUser(c)
+	if user == nil {
+		pureJsonMsg(c, http.StatusUnauthorized, false, "Please sign in again")
+		return
+	}
 	if user.Username != form.OldUsername || !crypto.CheckPasswordHash(user.Password, form.OldPassword) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New(I18nWeb(c, "pages.settings.toasts.originalUserPassIncorrect")))
 		return
@@ -213,21 +228,38 @@ func (a *SettingController) updateUser(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), err)
 		return
 	}
-	err = a.userService.UpdateUser(user.Id, form.NewUsername, form.NewPassword)
+	committedEpoch, err := a.userService.UpdateUserWithEpoch(user.Id, user.LoginEpoch, form.NewUsername, form.NewPassword)
+	if errors.Is(err, panel.ErrUserEpochConflict) {
+		pureJsonMsg(c, http.StatusConflict, false, err.Error())
+		return
+	}
 	if err == nil {
-		user.Username = form.NewUsername
-		user.Password, _ = crypto.HashPasswordAsBcrypt(form.NewPassword)
-		if saveErr := session.SetLoginUser(c, user); saveErr != nil {
-			err = saveErr
-		}
+		// The cookie carries the epoch this update committed: a later revocation still ends it.
+		err = session.SetLoginUser(c, &model.User{Id: user.Id, LoginEpoch: committedEpoch})
 	}
 	jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUser"), err)
 }
 
 // restartPanel restarts the panel service after a delay.
 func (a *SettingController) restartPanel(c *gin.Context) {
+	answer := entity.PanelRestart{TLS: c.Request.TLS != nil, NextTLS: a.settingService.DirectHTTPSConfigured()}
+	if addr, ok := c.Request.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
+		answer.Port = addr.Port
+	}
+	answer.NextPort, _ = a.settingService.GetListenPort()
 	err := a.panelService.RestartPanel(time.Second * 3)
-	jsonMsg(c, I18nWeb(c, "pages.settings.restartPanelSuccess"), err)
+	writeNodeMsgObj(c, I18nWeb(c, "pages.settings.restartPanelAccepted"), answer, err, func() *nodepb.Envelope {
+		return &nodepb.Envelope{
+			Obj: &nodepb.Envelope_PanelRestart{
+				PanelRestart: &nodepb.PanelRestart{
+					Port:     int32(answer.Port),
+					Tls:      answer.TLS,
+					NextPort: int32(answer.NextPort),
+					NextTls:  answer.NextTLS,
+				},
+			},
+		}
+	})
 }
 
 // getDefaultXrayConfig retrieves the default Xray configuration.

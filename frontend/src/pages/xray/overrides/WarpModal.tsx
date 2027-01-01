@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Collapse, Divider, Form, Input, message, Modal, Tag } from 'antd';
+import { Alert, Button, Collapse, Divider, Form, Input, message, Modal, Spin, Tag } from 'antd';
 import { ApiOutlined, SyncOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { FormProvider, useForm, useWatch } from 'react-hook-form';
 
 import { HttpUtil, SizeFormatter, ObjectUtil, Wireguard } from '@/utils';
 import { FormField } from '@/components/form/rhf';
+import DeletionImpactList from '../DeletionImpactList';
+import type { DeletionImpact } from '../reference-cleanup';
 import './WarpModal.css';
 
 interface WarpModalProps {
@@ -14,6 +16,7 @@ interface WarpModalProps {
   onClose: () => void;
   onAddOutbound: (outbound: Record<string, unknown>) => void;
   onResetOutbound: (payload: { index: number; outbound: Record<string, unknown> }) => void;
+  planRemoveOutbound: (tag: string) => DeletionImpact;
   onRemoveOutbound: (tag: string) => void;
 }
 
@@ -118,6 +121,33 @@ export function buildWarpMasqueOutbound(reg: WarpMasqueRegistration): Record<str
   };
 }
 
+/** Puts a new enrollment on a stored outbound and leaves the rest of it as the operator set it. */
+function renewWarpMasqueOutbound(
+  existing: Record<string, unknown>,
+  reg: WarpMasqueRegistration,
+): Record<string, unknown> {
+  const fresh = buildWarpMasqueOutbound(reg);
+  if (existing.protocol !== fresh.protocol) return fresh;
+  const freshStream = fresh.streamSettings as Record<string, unknown>;
+  const { masqueSettings, ...stream } = (existing.streamSettings ?? {}) as Record<string, unknown>;
+  return {
+    ...existing,
+    settings: {
+      ...(fresh.settings as object),
+      ...(existing.settings as object | undefined),
+      address: reg.endpoint,
+    },
+    streamSettings: {
+      ...freshStream,
+      ...stream,
+      masqueSettings: {
+        ...(masqueSettings as object | undefined),
+        ...(freshStream.masqueSettings as object),
+      },
+    },
+  };
+}
+
 export function mergeWarpRotation(
   existing: Record<string, unknown> | undefined,
   data: WarpData | null,
@@ -160,13 +190,17 @@ export default function WarpModal({
   onClose,
   onAddOutbound,
   onResetOutbound,
+  planRemoveOutbound,
   onRemoveOutbound,
 }: WarpModalProps) {
   const { t } = useTranslation();
   const [messageApi, messageContextHolder] = message.useMessage();
+  const [modal, modalContextHolder] = Modal.useModal();
   const [loading, setLoading] = useState(false);
   const [warpData, setWarpData] = useState<WarpData | null>(null);
   const [warpConfig, setWarpConfig] = useState<WarpConfig | null>(null);
+  const [dataFailed, setDataFailed] = useState(false);
+  const [intervalLoaded, setIntervalLoaded] = useState(false);
   const [licenseError, setLicenseError] = useState('');
   const [stagedOutbound, setStagedOutbound] = useState<Record<string, unknown> | null>(null);
   const methods = useForm<WarpFormValues>({ defaultValues: EMPTY });
@@ -191,13 +225,19 @@ export default function WarpModal({
     setLoading(true);
     try {
       const msg = await HttpUtil.post<string>('/panel/api/xray/warp/data');
+      let dataLoaded = Boolean(msg?.success);
       if (msg?.success) {
-        const raw = msg.obj;
-        setWarpData(raw && raw.length > 0 ? JSON.parse(raw) : null);
+        try {
+          setWarpData(msg.obj ? JSON.parse(msg.obj) : null);
+        } catch {
+          dataLoaded = false;
+        }
       }
+      setDataFailed(!dataLoaded);
       const settingMsg = await HttpUtil.post<Record<string, unknown>>('/panel/api/setting/all');
       if (settingMsg?.success && settingMsg.obj) {
         methods.setValue('updateInterval', Number(settingMsg.obj.warpUpdateInterval) || 0);
+        setIntervalLoaded(true);
       }
     } finally {
       setLoading(false);
@@ -211,6 +251,8 @@ export default function WarpModal({
       setWarpConfig(null);
       setStagedOutbound(null);
       setLicenseError('');
+      setIntervalLoaded(false);
+      setLoading(true);
     }
   }
 
@@ -335,15 +377,31 @@ export default function WarpModal({
     }
   }
 
+  function confirmDelete() {
+    modal.confirm({
+      title: `${t('pages.xray.warp.deleteAccount')}?`,
+      content: <DeletionImpactList impact={planRemoveOutbound('warp')} />,
+      okText: t('delete'),
+      okType: 'danger',
+      cancelText: t('cancel'),
+      onOk: delConfig,
+    });
+  }
+
   async function addMasqueOutbound() {
     setLoading(true);
     try {
       const msg = await HttpUtil.post<string>('/panel/api/xray/warp/regMasque');
       if (!msg?.success || !msg.obj) return;
-      const outbound = buildWarpMasqueOutbound(JSON.parse(msg.obj) as WarpMasqueRegistration);
-      const index = templateSettings?.outbounds?.findIndex((o) => o?.tag === 'warp-masque') ?? -1;
-      if (index >= 0) onResetOutbound({ index, outbound });
-      else onAddOutbound(outbound);
+      const registration = JSON.parse(msg.obj) as WarpMasqueRegistration;
+      const outbounds = templateSettings?.outbounds ?? [];
+      const index = outbounds.findIndex((o) => o?.tag === 'warp-masque');
+      if (index >= 0) {
+        const outbound = renewWarpMasqueOutbound(outbounds[index], registration);
+        onResetOutbound({ index, outbound });
+      } else {
+        onAddOutbound(buildWarpMasqueOutbound(registration));
+      }
       onClose();
     } finally {
       setLoading(false);
@@ -359,20 +417,42 @@ export default function WarpModal({
     onClose();
   }
   function resetOutbound() {
-    if (!stagedOutbound) return;
-    onResetOutbound({ index: warpOutboundIndex, outbound: stagedOutbound });
+    const existing = templateSettings?.outbounds?.[warpOutboundIndex] as
+      | Record<string, unknown>
+      | undefined;
+    const outbound =
+      existing?.protocol === 'wireguard'
+        ? mergeWarpRotation(existing, warpData, warpConfig)
+        : stagedOutbound;
+    if (!outbound) return;
+    onResetOutbound({ index: warpOutboundIndex, outbound });
     onClose();
   }
 
   const hasWarp = !ObjectUtil.isEmpty(warpData);
   const hasConfig = !ObjectUtil.isEmpty(warpConfig);
+  const loadFailedAlert = (
+    <Alert
+      type="error"
+      showIcon
+      title={t('somethingWentWrong')}
+      action={
+        <Button size="small" loading={loading} onClick={() => void fetchData()}>
+          {t('refresh')}
+        </Button>
+      }
+    />
+  );
 
   return (
     <>
       {messageContextHolder}
+      {modalContextHolder}
       <Modal open={open} title="Cloudflare WARP" footer={null} onCancel={onClose}>
         <FormProvider {...methods}>
-          {!hasWarp ? (
+          {dataFailed ? (
+            loadFailedAlert
+          ) : !hasWarp ? (
             <Button
               type="primary"
               loading={loading}
@@ -410,7 +490,7 @@ export default function WarpModal({
                 danger
                 className="mt-8"
                 icon={<DeleteOutlined aria-hidden />}
-                onClick={delConfig}
+                onClick={confirmDelete}
               >
                 {t('pages.xray.warp.deleteAccount')}
               </Button>
@@ -460,7 +540,13 @@ export default function WarpModal({
                   {
                     key: '2',
                     label: t('pages.xray.warp.autoUpdateIp', 'Auto Update IP Address'),
-                    children: (
+                    children: !intervalLoaded ? (
+                      loading ? (
+                        <Spin />
+                      ) : (
+                        loadFailedAlert
+                      )
+                    ) : (
                       <Form
                         colon={false}
                         labelCol={{ md: { span: 8 } }}

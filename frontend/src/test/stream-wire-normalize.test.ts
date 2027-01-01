@@ -12,7 +12,7 @@ import {
   validateRealityTarget,
 } from '@/lib/xray/stream-wire-normalize';
 import { InboundFormSchema } from '@/schemas/forms/inbound-form';
-import { HappyEyeballsSchema } from '@/schemas/protocols/stream/sockopt';
+import { newHappyEyeballs } from '@/schemas/protocols/stream/sockopt';
 import type { InboundFormValues } from '@/schemas/forms/inbound-form';
 import { XHttpXmuxSchema, XMUX_FRESH_DEFAULTS } from '@/schemas/protocols/stream/xhttp';
 
@@ -148,6 +148,44 @@ describe('normalizeXhttpForWire stream-one', () => {
     expect(out).not.toHaveProperty('scMinPostsIntervalMs');
   });
 
+  it('drops h2Params once its only value is cleared in the form', () => {
+    const out = normalizeXhttpForWire(
+      { path: '/app', mode: 'stream-one', h2Params: { MaxReadFrameSize: null } },
+      'inbound',
+    );
+
+    expect(out).not.toHaveProperty('h2Params');
+  });
+
+  it('keeps the other h2Params when the frame size is cleared', () => {
+    const out = normalizeXhttpForWire(
+      {
+        path: '/app',
+        mode: 'stream-one',
+        h2Params: { MaxReadFrameSize: null, MaxConcurrentStreams: 512 },
+      },
+      'inbound',
+    );
+
+    expect(out.h2Params).toEqual({ MaxConcurrentStreams: 512 });
+  });
+
+  // The core refuses header and cookie placement in every other mode, an absent one included.
+  it.each(['inbound', 'outbound'] as const)(
+    'keeps header and cookie data placement for packet-up only on the %s side',
+    (side) => {
+      const placement = (mode: string | undefined, uplinkDataPlacement: string) =>
+        normalizeXhttpForWire({ path: '/', mode, uplinkDataPlacement }, side).uplinkDataPlacement;
+      expect(placement('packet-up', 'header')).toBe('header');
+      expect(placement('packet-up', 'cookie')).toBe('cookie');
+      expect(placement('auto', 'body')).toBe('body');
+      for (const mode of [undefined, '', 'auto', 'stream-up', 'stream-one']) {
+        expect(placement(mode, 'header')).toBeUndefined();
+        expect(placement(mode, 'cookie')).toBeUndefined();
+      }
+    },
+  );
+
   it('keeps xmux on outbound stream-one', () => {
     const out = normalizeXhttpForWire(
       {
@@ -242,9 +280,8 @@ describe('normalizeXhttpForWire stream-one', () => {
     expect(xmux.maxConnections).toBe('8');
   });
 
-  it('bare schema defaults keep only one exclusive xmux strategy non-zero', () => {
-    expect(XHttpXmuxSchema.parse({}).maxConnections).toBe(0);
-    expect(XHttpXmuxSchema.parse({}).maxConcurrency).toBe('16-32');
+  it('an empty stored XMUX block leaves both connection strategies to core', () => {
+    expect(XHttpXmuxSchema.parse({})).toEqual({});
   });
 
   it('XMUX_FRESH_DEFAULTS seeds the core maxConnections fallback without a competing maxConcurrency', () => {
@@ -304,15 +341,15 @@ describe('normalizeSockoptForWire', () => {
     expect(out?.domainStrategy).toBe('UseIP');
   });
 
-  it('keeps a freshly toggled happyEyeballs (schema defaults) across the wire round trip', () => {
+  it('keeps a freshly toggled happyEyeballs across the wire round trip', () => {
     const out = normalizeSockoptForWire({
-      happyEyeballs: HappyEyeballsSchema.parse({}),
+      happyEyeballs: newHappyEyeballs(),
     });
 
     expect(out?.happyEyeballs).toEqual({ tryDelayMs: 250 });
   });
 
-  it('keeps an explicit tryDelayMs of 0 so it cannot rehydrate as the 250 default', () => {
+  it('keeps an explicit tryDelayMs of 0', () => {
     const out = normalizeSockoptForWire({
       happyEyeballs: { tryDelayMs: 0, prioritizeIPv6: true, interleave: 1, maxConcurrentTry: 4 },
     });
@@ -610,6 +647,58 @@ describe('inbound formValuesToWirePayload integration', () => {
   });
 });
 
+describe('signed keep-alive wire payloads', () => {
+  it('saves negative inbound sockopt and XMUX values as exact numbers', () => {
+    const values = {
+      remark: 'signed',
+      enable: true,
+      port: 443,
+      listen: '0.0.0.0',
+      tag: 'signed-443',
+      expiryTime: 0,
+      sniffing: { enabled: false },
+      up: 0,
+      down: 0,
+      total: 0,
+      trafficReset: 'never',
+      lastTrafficResetTime: 0,
+      nodeId: null,
+      protocol: 'vless',
+      settings: { clients: [], decryption: 'none' },
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: {
+          path: '/app',
+          mode: 'auto',
+          enableXmux: true,
+          xmux: { hKeepAlivePeriod: -1 },
+        },
+        sockopt: { tcpKeepAliveIdle: -1, tcpKeepAliveInterval: -2 },
+      },
+    } as unknown as InboundFormValues;
+
+    const stream = JSON.parse(formValuesToWirePayload(values).streamSettings) as {
+      sockopt: Record<string, unknown>;
+      xhttpSettings: { xmux: Record<string, unknown> };
+    };
+    expect(stream.sockopt.tcpKeepAliveIdle).toBe(-1);
+    expect(stream.sockopt.tcpKeepAliveInterval).toBe(-2);
+    expect(stream.xhttpSettings.xmux.hKeepAlivePeriod).toBe(-1);
+  });
+
+  it('saves a negative outbound sockopt value as an exact number', () => {
+    const wire = outboundToWire({
+      protocol: 'freedom',
+      tag: 'direct',
+      settings: {},
+      streamSettings: { sockopt: { tcpKeepAliveIdle: -1 } },
+    } as Parameters<typeof outboundToWire>[0]);
+
+    expect(wire.streamSettings).toMatchObject({ sockopt: { tcpKeepAliveIdle: -1 } });
+  });
+});
+
 describe('freedom outbound sockopt wire payload', () => {
   it('preserves happyEyeballs on direct freedom outbound', () => {
     const wire = outboundToWire({
@@ -638,5 +727,53 @@ describe('freedom outbound sockopt wire payload', () => {
         },
       },
     });
+  });
+});
+
+describe('signed keep-alive normalization', () => {
+  it('keeps negative sockopt values and drops only exact zeros', () => {
+    expect(
+      normalizeSockoptForWire({ tcpKeepAliveIdle: -1, tcpKeepAliveInterval: -2 }),
+    ).toMatchObject({ tcpKeepAliveIdle: -1, tcpKeepAliveInterval: -2 });
+    expect(
+      normalizeSockoptForWire({ tcpKeepAliveIdle: 0, tcpKeepAliveInterval: 0 }),
+    ).toBeUndefined();
+  });
+
+  it.each(['inbound', 'outbound'] as const)('keeps a signed XMUX period on %s', (side) => {
+    const out = normalizeXhttpForWire(
+      { path: '/up', enableXmux: true, xmux: { hKeepAlivePeriod: -1 } },
+      side,
+    );
+    expect(out.xmux).toMatchObject({ hKeepAlivePeriod: -1 });
+  });
+});
+
+describe('normalizeStreamSettingsForWire nested values the form leaves behind', () => {
+  // The core refuses `"headers": []` and an empty range wherever an XHTTP block is read.
+  it('cleans the XHTTP block of a separate download like the main one', () => {
+    const xhttpSettings = { path: '/', headers: [], sessionIDLength: '', xPaddingBytes: '1-2' };
+    const downloadSettings = { network: 'xhttp', address: 'd.example', port: 443, xhttpSettings };
+    const out = normalizeStreamSettingsForWire(
+      { network: 'xhttp', xhttpSettings: { path: '/up', downloadSettings } },
+      { side: 'outbound' },
+    );
+    expect(out.xhttpSettings).toEqual({
+      path: '/up',
+      downloadSettings: { ...downloadSettings, xhttpSettings: { path: '/', xPaddingBytes: '1-2' } },
+    });
+  });
+
+  // The core sends a request line without a path for an empty entry.
+  it.each([
+    [['/a', ''], { version: '1.1', path: ['/a'] }],
+    [['', ''], { version: '1.1' }],
+  ])('drops the empty paths of a RAW request: %j', (path, request) => {
+    const header = (value: object) => ({ header: { type: 'http', request: value } });
+    const out = normalizeStreamSettingsForWire(
+      { network: 'tcp', tcpSettings: header({ version: '1.1', path }) },
+      { side: 'outbound' },
+    );
+    expect(out.tcpSettings).toEqual(header(request));
   });
 });

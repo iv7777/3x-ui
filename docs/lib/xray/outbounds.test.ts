@@ -47,28 +47,19 @@ describe('buildOutbound — proxy protocols', () => {
     expect('vnext' in s).toBe(false);
   });
 
-  // xray-core 26.12.22 refuses the nested vnext/servers lists, so a pasted one stops the core.
   it.each([
-    [
-      'vmess',
-      { id: 'uuid-2' },
-      { address: 'example.com', port: 443, id: 'uuid-2', security: 'auto' },
-    ],
-    ['trojan', { password: 'pw' }, { address: 'example.com', port: 443, password: 'pw' }],
+    ['vmess', { id: 'uuid-2' }, { id: 'uuid-2', security: 'auto' }],
+    ['trojan', { password: 'pw' }, { password: 'pw' }],
     [
       'shadowsocks',
       { password: 'pw', method: 'aes-256-gcm' },
-      { address: 'example.com', port: 443, password: 'pw', method: 'aes-256-gcm' },
+      { password: 'pw', method: 'aes-256-gcm' },
     ],
-    [
-      'socks',
-      { username: 'u', password: 'p' },
-      { address: 'example.com', port: 443, user: 'u', pass: 'p' },
-    ],
-    ['http', {}, { address: 'example.com', port: 443 }],
-  ] as const)('%s uses the flat settings form', (kind, credentials, settings) => {
-    const ob = buildOutbound({ kind, tag: 'x', server: { ...base, ...credentials } });
-    expect(ob.settings).toEqual(settings);
+    ['socks', { username: 'u', password: 'pw' }, { user: 'u', pass: 'pw' }],
+    ['http', {}, {}],
+  ] as const)('%s uses the flat settings form', (kind, server, want) => {
+    const ob = buildOutbound({ kind, tag: 'x', server: { ...base, ...server } });
+    expect(ob.settings).toEqual({ ...base, ...want });
   });
 
   it('coerces a string port to a number', () => {

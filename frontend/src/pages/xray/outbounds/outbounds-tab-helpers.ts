@@ -1,13 +1,16 @@
 import type { TFunction } from 'i18next';
 
+import { flatServerSettings } from '@/lib/xray/flat-server';
 import { isOutboundProtocol, OutboundProtocols as Protocols } from '@/schemas/primitives';
 import { isUdpOutbound } from '@/hooks/useXraySetting';
+import { isOutboundDisabled, type OutboundName } from '@/lib/xray/outbound-availability';
 import type {
   OutboundTestMode,
   OutboundTestState,
   OutboundTrafficRow,
 } from '@/hooks/useXraySetting';
 
+import { isBalancerLoopbackTag } from '../balancers/balancer-loopback';
 import type { OutboundRow } from './outbounds-tab-types';
 
 /**
@@ -34,13 +37,8 @@ export function outboundAddresses(o: OutboundRow): string[] {
     case isOutboundProtocol(o, Protocols.Trojan):
     case isOutboundProtocol(o, Protocols.Hysteria):
     case isOutboundProtocol(o, Protocols.Masque): {
-      // A pasted row can still nest its server; the probe reads both shapes too.
-      const nested = (settings?.vnext ?? settings?.servers) as
-        | Array<{ address?: string; port?: number }>
-        | undefined;
-      const addr = nested?.[0]?.address || (settings?.address as string | undefined);
-      const port = nested?.[0]?.port || (settings?.port as string | number | undefined);
-      return addr || port ? [`${addr || ''}:${port || ''}`] : [];
+      const { address, port } = flatServerSettings(settings ?? {});
+      return address || port ? [`${address || ''}:${port || ''}`] : [];
     }
     case isOutboundProtocol(o, Protocols.DNS): {
       const addr = (settings?.rewriteAddress as string) || (settings?.address as string) || '';
@@ -58,8 +56,28 @@ export function outboundAddresses(o: OutboundRow): string[] {
   }
 }
 
+type RawOutbound = Record<string, unknown>;
+
+/** The outbounds of a pasted list or config, or null when it is neither. */
+export function outboundsToImport(parsed: unknown): RawOutbound[] | null {
+  const holder = parsed as { outbounds?: unknown } | null;
+  const entries = Array.isArray(parsed) ? parsed : holder?.outbounds;
+  if (!Array.isArray(entries)) return null;
+  if (entries.some((o) => !o || typeof o !== 'object' || Array.isArray(o))) return null;
+  // The panel makes a balancer's loopback itself, so one from an exported list would be a second.
+  return (entries as RawOutbound[]).filter((o) => !isBalancerLoopbackTag(String(o.tag ?? '')));
+}
+
+/** A tag that two enabled outbounds share, which keeps the core from starting. */
+export function sharedOutboundTag(outbounds: readonly unknown[]): string {
+  const tags = outbounds
+    .filter((o) => !isOutboundDisabled(o))
+    .map((o) => String((o as RawOutbound | null)?.tag ?? ''));
+  return tags.find((tag, index) => tag !== '' && tags.indexOf(tag) !== index) ?? '';
+}
+
 export function isUntestable(o: OutboundRow): boolean {
-  if (!o) return true;
+  if (!o || o.lostVia !== undefined) return true;
   if (
     isOutboundProtocol(o, Protocols.Blackhole) ||
     isOutboundProtocol(o, Protocols.Loopback) ||
@@ -77,8 +95,25 @@ export function showSecurity(security?: string): boolean {
   return security === 'tls' || security === 'reality';
 }
 
+const TRANSPORT_TAG_PROTOCOLS = [
+  Protocols.VMess,
+  Protocols.VLESS,
+  Protocols.Trojan,
+  Protocols.Shadowsocks,
+];
+
+export function showTransport(o: OutboundRow): boolean {
+  return TRANSPORT_TAG_PROTOCOLS.some((id) => isOutboundProtocol(o, id));
+}
+
 export function effectiveTestMode(o: unknown, mode: OutboundTestMode): OutboundTestMode {
   return mode === 'tcp' && isUdpOutbound(o) ? 'http' : mode;
+}
+
+export function defaultChangeLine({ tag, protocol }: OutboundName, t: TFunction): string {
+  return tag
+    ? t('pages.xray.outbound.disableDefault', { tag })
+    : t('pages.xray.outbound.disableDefaultUntagged', { protocol });
 }
 
 export function testModeLabel(mode: string, t: TFunction): string {
@@ -111,16 +146,10 @@ export function countryName(country?: string, locale?: string): string {
   }
 }
 
-export function isTesting<K extends string | number>(
-  states: Record<K, OutboundTestState>,
-  idx: K,
-): boolean {
-  return !!states?.[idx]?.testing;
+export function isTesting(states: Record<string, OutboundTestState>, testKey: string): boolean {
+  return !!states?.[testKey]?.testing;
 }
 
-export function testResult<K extends string | number>(
-  states: Record<K, OutboundTestState>,
-  idx: K,
-) {
-  return states?.[idx]?.result || null;
+export function testResult(states: Record<string, OutboundTestState>, testKey: string) {
+  return states?.[testKey]?.result || null;
 }

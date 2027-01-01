@@ -1,17 +1,19 @@
 package service
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+	"github.com/mhsanaei/3x-ui/v3/internal/database/inboundmove"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 
+	"github.com/xtls/xray-core/infra/conf"
 	"gorm.io/gorm"
 )
 
@@ -60,122 +62,155 @@ func (s *FallbackService) GetParentForChild(childId int) (*model.InboundFallback
 	return &row, nil
 }
 
-// SetByMaster replaces the master's entire fallback list atomically. On a node-hosted
-// inbound it also queues the push that carries the list to the node.
+// SetByMaster replaces the master's entire fallback list atomically.
 func (s *FallbackService) SetByMaster(masterId int, items []FallbackInput) error {
 	return runSerializedTx(func(tx *gorm.DB) error {
 		var master model.Inbound
-		if err := tx.Where("id = ?", masterId).Limit(1).Find(&master).Error; err != nil {
+		if err := tx.First(&master, masterId).Error; err != nil {
 			return err
 		}
-		if len(items) > 0 {
-			if master.Id == 0 {
-				return gorm.ErrRecordNotFound
-			}
-			if !inboundCanHostFallbacks(&master) {
-				return fmt.Errorf("inbound %d cannot host fallbacks: use TCP with TLS/REALITY and disable VLESS decryption first", masterId)
-			}
+		if len(items) > 0 && !inboundCanHostFallbacks(&master) {
+			return fmt.Errorf("inbound %d cannot host fallbacks: use TCP with TLS/REALITY and disable VLESS decryption first", masterId)
 		}
-		if err := replaceFallbackRules(tx, masterId, items); err != nil {
+		if err := checkFallbackTargets(tx, &master, items); err != nil {
 			return err
 		}
-		if master.Id == 0 {
-			return nil
+		if err := tx.Where("master_id = ?", masterId).Delete(&model.InboundFallback{}).Error; err != nil {
+			return err
 		}
-		// The table is the only truth from here on; a stale settings copy would
-		// resurrect a rule the operator just deleted.
-		if stripped, changed := removeSettingsFallbacks(master.Settings); changed {
-			if err := tx.Model(&model.Inbound{}).Where("id = ?", masterId).Update("settings", stripped).Error; err != nil {
+		for i, c := range items {
+			childId := c.ChildId
+			if childId == masterId {
+				childId = 0
+			}
+			if childId <= 0 && strings.TrimSpace(c.Dest) == "" {
+				continue
+			}
+			row := model.InboundFallback{
+				MasterId:  masterId,
+				ChildId:   childId,
+				Name:      c.Name,
+				Alpn:      c.Alpn,
+				Path:      c.Path,
+				Dest:      c.Dest,
+				Xver:      c.Xver,
+				SortOrder: c.SortOrder,
+			}
+			if row.SortOrder == 0 {
+				row.SortOrder = i
+			}
+			if err := tx.Create(&row).Error; err != nil {
 				return err
 			}
 		}
-		if master.NodeID != nil {
-			return (&NodeService{}).MarkNodeDirtyTx(tx, *master.NodeID)
+		built, err := s.BuildFallbacksJSON(tx, masterId)
+		if err != nil {
+			return err
 		}
-		return nil
+		if err := checkFallbacksBuild(built); err != nil || master.NodeID == nil {
+			return err
+		}
+		return (&NodeService{}).MarkNodeDirtyTx(tx, *master.NodeID)
 	})
 }
 
-func replaceFallbackRules(tx *gorm.DB, masterId int, items []FallbackInput) error {
-	if err := tx.Where("master_id = ?", masterId).Delete(&model.InboundFallback{}).Error; err != nil {
+// checkFallbackTargets refuses targets the host does not reach under their own address, as they run on another
+// server, and any change while the host or a target is moved to one.
+func checkFallbackTargets(tx *gorm.DB, host *model.Inbound, items []FallbackInput) error {
+	ids := []int{host.Id}
+	local := make(map[int]bool)
+	for _, item := range items {
+		if item.ChildId > 0 {
+			ids = append(ids, item.ChildId)
+			local[item.ChildId] = local[item.ChildId] || strings.TrimSpace(item.Dest) == ""
+		}
+	}
+	onServer, err := inboundsOnServer(tx, host.NodeID, host.Id)
+	if err != nil {
 		return err
 	}
-	for i, c := range items {
-		childId := c.ChildId
-		if childId == masterId {
-			childId = 0
-		}
-		if childId <= 0 && strings.TrimSpace(c.Dest) == "" {
-			continue
-		}
-		row := model.InboundFallback{
-			MasterId:  masterId,
-			ChildId:   childId,
-			Name:      c.Name,
-			Alpn:      c.Alpn,
-			Path:      c.Path,
-			Dest:      c.Dest,
-			Xver:      c.Xver,
-			SortOrder: c.SortOrder,
-		}
-		if row.SortOrder == 0 {
-			row.SortOrder = i
-		}
-		if err := tx.Create(&row).Error; err != nil {
+	for _, batch := range chunkInts(ids, sqlInChunk) {
+		if err := inboundmove.CheckInboundFences(tx.Statement.Context, tx, batch); err != nil {
 			return err
+		}
+		var targets []model.Inbound
+		if err := tx.Select("id", "remark", "tag", "node_id", "origin_node_guid").Where("id IN ?", batch).Order("id").Find(&targets).Error; err != nil {
+			return err
+		}
+		for i := range targets {
+			if target := &targets[i]; local[target.Id] && !onServer(target) {
+				return fmt.Errorf("inbound %d (%s) runs on another server; set a destination that leads there, or choose an inbound on the same server", target.Id, cmp.Or(target.Remark, target.Tag))
+			}
 		}
 	}
 	return nil
 }
 
-// removeSettingsFallbacks drops the settings.fallbacks key from an inbound's
-// settings JSON; unparseable settings are returned untouched.
-func removeSettingsFallbacks(settings string) (string, bool) {
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
-		return settings, false
+// checkFallbacksBuild refuses a list the core would refuse at startup, for VLESS and Trojan alike.
+func checkFallbacksBuild(built []map[string]any) error {
+	if len(built) == 0 {
+		return nil
 	}
-	if _, has := parsed["fallbacks"]; !has {
-		return settings, false
-	}
-	delete(parsed, "fallbacks")
-	out, err := json.MarshalIndent(parsed, "", "  ")
+	raw, err := json.Marshal(built)
 	if err != nil {
-		return settings, false
+		return err
 	}
-	return string(out), true
+	var fallbacks []*conf.VLessInboundFallback
+	if err := json.Unmarshal(raw, &fallbacks); err != nil {
+		return err
+	}
+	_, err = (&conf.VLessInboundConfig{Decryption: "none", Fallbacks: fallbacks}).Build()
+	return err
 }
 
-// WireByMaster resolves the master's rules into the form panels exchange.
-func (s *FallbackService) WireByMaster(tx *gorm.DB, masterId int) (model.FallbackSet, error) {
-	byMaster, err := s.WireByMasters(tx, []int{masterId})
-	if err != nil {
+// fallbackDest is where the core reaches a child inbound: its unix socket without the file mode
+// that may follow the name, or its address.
+func fallbackDest(child *model.Inbound) string {
+	listen := strings.TrimSpace(child.Listen)
+	if strings.HasPrefix(listen, "/") || strings.HasPrefix(listen, "@") {
+		name, _, _ := strings.Cut(listen, ",")
+		return name
+	}
+	listen = strings.Trim(listen, "[]")
+	if listen == "" || listen == "0.0.0.0" || listen == "::" || listen == "::0" {
+		listen = "127.0.0.1"
+	}
+	return net.JoinHostPort(listen, strconv.Itoa(child.Port))
+}
+
+// hostsOnNode are the inbounds of the node whose fallbacks are kept in rows.
+func (s *FallbackService) hostsOnNode(tx *gorm.DB, nodeID int) (map[int]struct{}, error) {
+	var ids []int
+	if err := tx.Model(&model.InboundFallback{}).Distinct("master_id").
+		Where("master_id IN (?)", tx.Model(&model.Inbound{}).Select("id").Where("node_id = ?", nodeID)).
+		Pluck("master_id", &ids).Error; err != nil {
 		return nil, err
 	}
-	return byMaster[masterId], nil
+	hosts := make(map[int]struct{}, len(ids))
+	for _, id := range ids {
+		hosts[id] = struct{}{}
+	}
+	return hosts, nil
 }
 
-// WireByMasters resolves many masters' rules with two queries. Every requested
-// master is present in the result, with an empty set when it has no rules.
-func (s *FallbackService) WireByMasters(tx *gorm.DB, masterIds []int) (map[int]model.FallbackSet, error) {
+func (s *FallbackService) BuildFallbacksJSON(tx *gorm.DB, masterId int) ([]map[string]any, error) {
+	all, _, err := s.buildFallbacks(tx, masterId)
+	return all, err
+}
+
+// buildFallbacks also gives the dests that the rules take from a child that is off.
+func (s *FallbackService) buildFallbacks(tx *gorm.DB, masterId int) (all []map[string]any, idle []string, err error) {
 	if tx == nil {
 		tx = database.GetDB()
 	}
-	out := make(map[int]model.FallbackSet, len(masterIds))
-	for _, id := range masterIds {
-		out[id] = model.FallbackSet{}
-	}
-	if len(masterIds) == 0 {
-		return out, nil
-	}
 	var rows []model.InboundFallback
-	if err := tx.Where("master_id IN ?", masterIds).
+	if err := tx.Where("master_id = ?", masterId).
 		Order("sort_order ASC, id ASC").
 		Find(&rows).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(rows) == 0 {
-		return out, nil
+		return nil, nil, nil
 	}
 
 	childIds := make([]int, 0, len(rows))
@@ -183,14 +218,15 @@ func (s *FallbackService) WireByMasters(tx *gorm.DB, masterIds []int) (map[int]m
 		childIds = append(childIds, rows[i].ChildId)
 	}
 	var children []model.Inbound
-	if err := tx.Select("id", "listen", "port", "stream_settings").Where("id IN ?", childIds).Find(&children).Error; err != nil {
-		return nil, err
+	if err := tx.Where("id IN ?", childIds).Find(&children).Error; err != nil {
+		return nil, nil, err
 	}
 	byId := make(map[int]*model.Inbound, len(children))
 	for i := range children {
 		byId[children[i].Id] = &children[i]
 	}
 
+	all = make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
 		dest := strings.TrimSpace(r.Dest)
 		xver := r.Xver
@@ -199,129 +235,45 @@ func (s *FallbackService) WireByMasters(tx *gorm.DB, masterIds []int) (map[int]m
 			if !ok {
 				continue
 			}
-			dest = net.JoinHostPort(fallbackChildHost(child.Listen), strconv.Itoa(child.Port))
+			if dest = fallbackDest(child); !child.Enable {
+				idle = append(idle, dest)
+			}
 			// A child that accepts PROXY protocol rejects a fallback without the header (#6835);
 			// deriving it here keeps the row right through either order of toggling.
 			if xver == 0 && acceptsProxyProtocol(child.StreamSettings) {
 				xver = 1
 			}
 		}
-		w := model.FallbackWire{Dest: dest, Name: r.Name, Alpn: r.Alpn, Path: r.Path}
+		entry := map[string]any{
+			"dest": dest,
+		}
+		if r.Name != "" {
+			entry["name"] = r.Name
+		}
+		if r.Alpn != "" {
+			entry["alpn"] = r.Alpn
+		}
+		if r.Path != "" {
+			entry["path"] = r.Path
+		}
 		if xver > 0 {
-			w.Xver = xver
+			entry["xver"] = xver
 		}
-		out[r.MasterId] = append(out[r.MasterId], w)
+		all = append(all, entry)
 	}
-	return out, nil
+	return all, idle, nil
 }
 
-// fallbackChildHost is the address Xray reaches a child inbound on from the
-// same host: wildcard listens become loopback.
-func fallbackChildHost(listen string) string {
-	listen = strings.TrimSpace(listen)
-	if listen == "" || listen == "0.0.0.0" || listen == "::" || listen == "::0" {
-		return "127.0.0.1"
-	}
-	return listen
-}
-
-// ApplyWire makes the master's rules equal set and reports whether they changed.
-// A destination that is a sibling inbound is stored as that link, keeping its client links.
-func (s *FallbackService) ApplyWire(tx *gorm.DB, master *model.Inbound, set model.FallbackSet) (bool, error) {
-	current, err := s.WireByMaster(tx, master.Id)
-	if err != nil {
-		return false, err
-	}
-	if len(current) == 0 && len(set) == 0 || reflect.DeepEqual(current, set) {
-		return false, nil
-	}
-	items := make([]FallbackInput, 0, len(set))
-	for i, w := range set {
-		item := FallbackInput{Name: w.Name, Alpn: w.Alpn, Path: w.Path, Xver: w.Xver, SortOrder: i}
-		if child, err := siblingInboundForDest(tx, master, w.Dest); err != nil {
-			return false, err
-		} else if child != nil {
-			item.ChildId = child.Id
-			// The link derives this header itself; storing it would outlive the child's setting.
-			if w.Xver == 1 && acceptsProxyProtocol(child.StreamSettings) {
-				item.Xver = 0
-			}
-		} else {
-			item.Dest = w.Dest
-		}
-		items = append(items, item)
-	}
-	if err := replaceFallbackRules(tx, master.Id, items); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// siblingInboundForDest finds the single inbound beside master (same node, or
-// both local) that listens where dest points; nil when none or ambiguous.
-func siblingInboundForDest(tx *gorm.DB, master *model.Inbound, dest string) (*model.Inbound, error) {
-	host, portText, err := net.SplitHostPort(strings.TrimSpace(dest))
-	if err != nil {
-		host, portText = "127.0.0.1", strings.TrimSpace(dest)
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port <= 0 {
-		return nil, nil
-	}
-	q := tx.Model(&model.Inbound{}).Select("id", "listen", "stream_settings").Where("port = ? AND id <> ?", port, master.Id)
-	if master.NodeID == nil {
-		q = q.Where("node_id IS NULL")
-	} else {
-		q = q.Where("node_id = ?", *master.NodeID)
-	}
-	var candidates []model.Inbound
-	if err := q.Find(&candidates).Error; err != nil {
+// forgetInboundTx drops the rules of an inbound that is deleted. It returns where inbounds fell back to it and
+// have to be built again: node ids, 0 for this panel.
+func (s *FallbackService) forgetInboundTx(tx *gorm.DB, id int) ([]int, error) {
+	var servers []int
+	if err := tx.Model(&model.Inbound{}).Distinct("COALESCE(node_id, 0)").
+		Where("id <> ? AND id IN (?)", id, tx.Model(&model.InboundFallback{}).Select("master_id").Where("child_id = ? AND TRIM(dest) = ''", id)).
+		Pluck("COALESCE(node_id, 0)", &servers).Error; err != nil {
 		return nil, err
 	}
-	var match *model.Inbound
-	for i := range candidates {
-		if fallbackChildHost(candidates[i].Listen) != host {
-			continue
-		}
-		if match != nil {
-			return nil, nil
-		}
-		match = &candidates[i]
-	}
-	return match, nil
-}
-
-func (s *FallbackService) BuildFallbacksJSON(tx *gorm.DB, masterId int) ([]map[string]any, error) {
-	set, err := s.WireByMaster(tx, masterId)
-	if err != nil {
-		return nil, err
-	}
-	if len(set) == 0 {
-		return nil, nil
-	}
-	return fallbackEntries(set), nil
-}
-
-// fallbackEntries renders a rule set as the settings.fallbacks array Xray reads.
-func fallbackEntries(set model.FallbackSet) []map[string]any {
-	out := make([]map[string]any, 0, len(set))
-	for _, w := range set {
-		entry := map[string]any{"dest": w.Dest}
-		if w.Name != "" {
-			entry["name"] = w.Name
-		}
-		if w.Alpn != "" {
-			entry["alpn"] = w.Alpn
-		}
-		if w.Path != "" {
-			entry["path"] = w.Path
-		}
-		if w.Xver > 0 {
-			entry["xver"] = w.Xver
-		}
-		out = append(out, entry)
-	}
-	return out
+	return servers, database.ForgetFallbacksTx(tx, "= ?", id)
 }
 
 // HasDerivedFallbackTo reports whether a master's fallback takes its dest and xver from childId.

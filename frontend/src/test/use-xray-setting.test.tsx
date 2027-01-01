@@ -3,7 +3,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { useXraySetting } from '@/hooks/useXraySetting';
+import { isUdpOutbound, useXraySetting } from '@/hooks/useXraySetting';
 import { makeTestQueryClient } from '@/test/test-utils';
 import { HttpUtil, Msg } from '@/utils';
 
@@ -132,10 +132,195 @@ describe('useXraySetting', () => {
 
     await waitFor(() => expect(result.current.fetched).toBe(true));
     await act(async () => {
-      await result.current.testOutbound(0, outbound, 'tcp');
+      await result.current.testOutbound(outbound, 'tcp');
     });
 
     expect(bodies).toHaveLength(1);
     expect(bodies[0].mode).toBe(want);
   });
+
+  it('observes OpenVPN status from empty initial map through apply, failure, recovery, disable, and delete', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const enabledOutbound = {
+        tag: 'vpn',
+        protocol: 'openvpn',
+        settings: { profile: 'client\ndev tun\n', username: '', password: '', disabled: false },
+      };
+      let configPayload = xrayPayload({
+        openvpnEnabled: true,
+        openvpnStatuses: {},
+        xraySetting: { outbounds: [enabledOutbound] },
+      });
+      let liveStatus: Record<string, { state: string; error?: string }> = {};
+      const statusCalls: string[] = [];
+
+      vi.spyOn(HttpUtil, 'post').mockImplementation(async (url) => {
+        if (url === '/panel/api/xray/') {
+          return new Msg(true, '', JSON.stringify(configPayload));
+        }
+        return new Msg(true, '');
+      });
+      vi.spyOn(HttpUtil, 'get').mockImplementation(async (url) => {
+        if (url === '/panel/api/xray/openvpnStatus') {
+          statusCalls.push(url);
+          return new Msg(true, '', liveStatus);
+        }
+        return new Msg(true, '', []);
+      });
+
+      const queryClient = makeTestQueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useXraySetting(), { wrapper });
+
+      // Configured but not yet applied: polling starts despite empty initial status map.
+      await waitFor(() => expect(statusCalls.length).toBeGreaterThanOrEqual(1));
+      expect(result.current.openvpnStatuses).toEqual({});
+
+      // Subsequent runtime application.
+      liveStatus = { vpn: { state: 'connected' } };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() =>
+        expect(result.current.openvpnStatuses).toEqual({ vpn: { state: 'connected' } }),
+      );
+
+      // Runtime failure followed by recovery.
+      liveStatus = { vpn: { state: 'error', error: 'network failure' } };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() =>
+        expect(result.current.openvpnStatuses).toEqual({
+          vpn: { state: 'error', error: 'network failure' },
+        }),
+      );
+
+      liveStatus = { vpn: { state: 'connected' } };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() =>
+        expect(result.current.openvpnStatuses).toEqual({ vpn: { state: 'connected' } }),
+      );
+
+      // Disablement with delayed teardown stops polling once live status drains.
+      configPayload = xrayPayload({
+        openvpnEnabled: true,
+        openvpnStatuses: { vpn: { state: 'connected' } },
+        xraySetting: {
+          outbounds: [
+            { ...enabledOutbound, settings: { ...enabledOutbound.settings, disabled: true } },
+          ],
+        },
+      });
+      liveStatus = {};
+      await act(async () => {
+        await result.current.fetchAll();
+      });
+      await waitFor(() => expect(result.current.openvpnStatuses).toEqual({}));
+      const countAfterDisable = statusCalls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(statusCalls.length).toBe(countAfterDisable);
+
+      // Re-enabling then deleting stops polling cleanly.
+      configPayload = xrayPayload({
+        openvpnEnabled: true,
+        openvpnStatuses: {},
+        xraySetting: { outbounds: [{ tag: 'direct', protocol: 'freedom', settings: {} }] },
+      });
+      await act(async () => {
+        await result.current.fetchAll();
+      });
+      await waitFor(() => expect(result.current.openvpnStatuses).toEqual({}));
+      const countAfterDelete = statusCalls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(statusCalls.length).toBe(countAfterDelete);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not poll OpenVPN status when the feature flag is off', async () => {
+    const statusCalls: string[] = [];
+    vi.spyOn(HttpUtil, 'post').mockImplementation(async (url) => {
+      if (url === '/panel/api/xray/') {
+        return new Msg(
+          true,
+          '',
+          JSON.stringify(
+            xrayPayload({
+              openvpnEnabled: false,
+              openvpnStatuses: {},
+              xraySetting: {
+                outbounds: [
+                  { tag: 'vpn', protocol: 'openvpn', settings: { profile: 'client\ndev tun\n' } },
+                ],
+              },
+            }),
+          ),
+        );
+      }
+      return new Msg(true, '');
+    });
+    vi.spyOn(HttpUtil, 'get').mockImplementation(async (url) => {
+      if (url === '/panel/api/xray/openvpnStatus') {
+        statusCalls.push(url);
+        return new Msg(true, '', {});
+      }
+      return new Msg(true, '', []);
+    });
+
+    const queryClient = makeTestQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useXraySetting(), { wrapper });
+
+    await waitFor(() => expect(result.current.fetched).toBe(true));
+    expect(statusCalls).toHaveLength(0);
+  });
+
+  // The core takes one pool as an object and any letter case for the key; the DNS tab showed
+  // neither, and adding a pool there replaced or duplicated the stored one.
+  it('hands the tabs one shape for FakeDNS, loaded or typed in the raw editor', async () => {
+    const pool = { ipPool: '10.9.0.0/16', poolSize: 100 };
+    const payload = xrayPayload({ xraySetting: { fakeDns: pool } });
+    vi.spyOn(HttpUtil, 'post').mockImplementation(async (url) => {
+      if (url === '/panel/api/xray/') return new Msg(true, '', JSON.stringify(payload));
+      return new Msg(true, '');
+    });
+    const queryClient = makeTestQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useXraySetting(), { wrapper });
+
+    await waitFor(() => expect(result.current.fetched).toBe(true));
+    expect(result.current.templateSettings).toEqual({ fakedns: [pool] });
+
+    const typed = JSON.stringify({ FakeDNS: { ...pool, poolSize: 200 } });
+    act(() => result.current.setXraySetting(typed));
+    expect(result.current.templateSettings).toEqual({ fakedns: [{ ...pool, poolSize: 200 }] });
+    expect(result.current.xraySetting).toBe(typed);
+  });
+});
+
+// The server probes such an outbound through its one temporary core whatever mode was asked for, so
+// Test all must queue it there, or it collides with the batch already running.
+it.each([
+  ['h3', { alpn: ['h3'] }, true],
+  ['the default ALPN', undefined, true],
+  ['h2 and h3', { alpn: ['h2', 'h3'] }, true],
+  ['h2 alone', { alpn: ['h2'] }, false],
+])('takes a MASQUE outbound on %s for UDP', (_name, tlsSettings, udp) => {
+  const streamSettings = { network: 'masque', security: 'tls', tlsSettings };
+  expect(isUdpOutbound({ protocol: 'MASQUE', streamSettings })).toBe(udp);
 });

@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router';
 
 import CommandPalette from '@/components/command-palette/CommandPalette';
 import { commandPaletteStore } from '@/components/command-palette/useCommandPalette';
-import { HttpUtil, Msg } from '@/utils';
+import { ClipboardManager, HttpUtil, Msg } from '@/utils';
 import { renderWithProviders } from './test-utils';
 
 function renderPalette() {
@@ -107,10 +107,15 @@ describe('CommandPalette component', () => {
       commandPaletteStore.open();
     });
 
+    const titles = () =>
+      Array.from(document.querySelectorAll('.command-palette-item')).map((el) => el.textContent);
+    expect(titles()).toContain('Inbounds');
+
     const input = screen.getByPlaceholderText(/Type a command or search/i);
     fireEvent.change(input, { target: { value: 'settings' } });
 
-    expect(screen.getAllByText(/Panel Settings/i).length).toBeGreaterThan(0);
+    expect(titles()).toContain('Panel Settings');
+    expect(titles().every((title) => title?.startsWith('Panel Settings'))).toBe(true);
   });
 
   it('resets query on close and does not persist query on reopen', async () => {
@@ -268,11 +273,19 @@ describe('CommandPalette component', () => {
     expect(document.querySelector('.command-palette-search-icon.spinning')).toBeNull();
   });
 
-  it('keeps the row secondary action independent of the row control', async () => {
+  it('copies the subscription the panel serves, without touching the row control', async () => {
+    // The setting is blank until an admin fills it; the base the panel works out is in the defaults.
     vi.spyOn(HttpUtil, 'post').mockImplementation(
       async (url: string) =>
-        new Msg(true, '', url.includes('/setting/all') ? { subURI: 'https://sub.example/' } : {}),
+        new Msg(
+          true,
+          '',
+          url.includes('/setting/defaultSettings')
+            ? { subEnable: true, subURI: 'https://panel.example:2096/sub/' }
+            : { subURI: '' },
+        ),
     );
+    const copy = vi.spyOn(ClipboardManager, 'copyText').mockResolvedValue(true);
     vi.spyOn(HttpUtil, 'get').mockImplementation(async (url: string) => {
       if (url.includes('/panel/api/inbounds/options')) return new Msg(true, '', []);
       if (url.includes('search=ali')) {
@@ -313,6 +326,8 @@ describe('CommandPalette component', () => {
     // Enter on the copy button must not also fire the row's own action.
     fireEvent.keyDown(copyBtn as Element, { key: 'Enter' });
     expect(commandPaletteStore.getSnapshot()).toBe(true);
+    fireEvent.click(copyBtn as Element);
+    expect(copy).toHaveBeenCalledWith('https://panel.example:2096/sub/sub123');
   });
 
   it('renders a single theme action item without duplicates', () => {

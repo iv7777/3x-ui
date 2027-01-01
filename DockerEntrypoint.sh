@@ -33,7 +33,7 @@ EOF
     # added later without regenerating these files.
     SSH_PORTS=$(grep -oE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config 2>/dev/null | grep -oE '[0-9]+' | paste -sd, -)
     [ -z "$SSH_PORTS" ] && SSH_PORTS="22"
-    PANEL_PORT=$(/app/x-ui setting -show true 2>/dev/null | grep -Eo 'port: .+' | awk '{print $2}')
+    PANEL_PORT=$(/app/x-ui setting -show 2>/dev/null | grep -Eo 'port: .+' | awk '{print $2}')
     EXEMPT_PORTS="$SSH_PORTS"
     [ -n "$PANEL_PORT" ] && EXEMPT_PORTS="$EXEMPT_PORTS,$PANEL_PORT"
 
@@ -69,14 +69,21 @@ EOF
     fail2ban-client -x start
 fi
 
-# Certificate auto-renewal: acme.sh (installed by the panel's SSL menu) relies
-# on a root crontab entry, but the crontab is lost when the container is
-# recreated and crond was never started. Re-register the job and run crond so
-# renewals actually fire; mount /root/.acme.sh as a volume to keep acme state.
+# Certificate auto-renewal: acme.sh (installed by the panel's SSL menu) and the
+# IP certificate job rely on root crontab entries, but the crontab is lost when
+# the container is recreated. Re-register both; mount /root/.acme.sh and
+# /root/cert as volumes to keep their state.
 if [ -f /root/.acme.sh/acme.sh ]; then
     /root/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1
-    crond
+    if [ -f /root/cert/ip/.xui-ip-ssl/renew-v1 ]; then
+        /usr/bin/x-ui restore-ip-ssl-job >/dev/null
+    fi
+elif [ -f /root/cert/ip/.xui-ip-ssl/current/config ]; then
+    echo "The IP certificate will not renew: /root/.acme.sh is missing. Mount it as a volume and issue the certificate again." >&2
 fi
+
+# Always run crond, so a certificate issued later renews without a container restart.
+crond
 
 # Run x-ui
 exec /app/x-ui

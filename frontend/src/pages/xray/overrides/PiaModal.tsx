@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Divider, Form, Input, message, Modal, Select } from 'antd';
+import { Button, Checkbox, Divider, Form, Input, message, Modal, Select, Space } from 'antd';
 import { LoginOutlined } from '@ant-design/icons';
 import { FormProvider, useForm, useWatch } from 'react-hook-form';
 
@@ -12,6 +12,7 @@ import './PiaModal.css';
 interface PiaOutboundRow {
   tag?: string;
   piaHostname?: string;
+  settings?: unknown;
 }
 
 interface PiaModalProps {
@@ -30,6 +31,8 @@ interface PiaModalProps {
 interface PiaAccount {
   username?: string;
   accountHint?: string;
+  autoRenew?: boolean;
+  encryptionEnabled?: boolean;
 }
 
 interface PiaCountry {
@@ -60,6 +63,7 @@ interface PiaKey {
 interface PiaFormValues {
   username: string;
   password: string;
+  autoRenew: boolean;
   countryCode: string | null;
   regionId: string | null;
   hostname: string | null;
@@ -68,6 +72,7 @@ interface PiaFormValues {
 const EMPTY: PiaFormValues = {
   username: '',
   password: '',
+  autoRenew: false,
   countryCode: null,
   regionId: null,
   hostname: null,
@@ -80,11 +85,8 @@ const allRegionsTransform = {
   output: (value: unknown) => (value === ALL_REGIONS ? null : value),
 };
 
-function piaHostnameOf(outbound: PiaOutboundRow): string {
-  if (typeof outbound.piaHostname === 'string' && outbound.piaHostname.trim()) {
-    return outbound.piaHostname.trim();
-  }
-  return '';
+function piaHostnameOf(outbound: PiaOutboundRow | null): string {
+  return typeof outbound?.piaHostname === 'string' ? outbound.piaHostname.trim() : '';
 }
 
 function piaTagPart(s: string, stripDomain: boolean): string {
@@ -125,6 +127,27 @@ function buildPiaOutbound(key: PiaKey): Record<string, unknown> {
   };
 }
 
+/** Puts a new key on a stored outbound and leaves the rest of it as the operator set it. */
+function renewPiaOutbound(existing: PiaOutboundRow, key: PiaKey): Record<string, unknown> {
+  const fresh = buildPiaOutbound(key);
+  const freshSettings = fresh.settings as Record<string, unknown>;
+  const stored = (existing.settings ?? {}) as { peers?: unknown };
+  const storedPeer = Array.isArray(stored.peers) ? stored.peers[0] : undefined;
+  const [freshPeer] = freshSettings.peers as Record<string, unknown>[];
+  return {
+    ...fresh,
+    ...existing,
+    piaHostname: key.hostname,
+    settings: {
+      ...freshSettings,
+      ...stored,
+      secretKey: key.secretKey,
+      address: [key.address],
+      peers: [{ ...freshPeer, ...storedPeer, publicKey: key.publicKey, endpoint: key.endpoint }],
+    },
+  };
+}
+
 export default function PiaModal({
   open,
   templateSettings,
@@ -140,16 +163,19 @@ export default function PiaModal({
   const [regions, setRegions] = useState<PiaRegion[]>([]);
   const [servers, setServers] = useState<PiaServer[]>([]);
   const methods = useForm<PiaFormValues>({ defaultValues: EMPTY });
+  const autoRenew = useWatch({ control: methods.control, name: 'autoRenew' }) ?? false;
   const regionId = useWatch({ control: methods.control, name: 'regionId' });
   const hostname = useWatch({ control: methods.control, name: 'hostname' });
+  const sessionRef = useRef(0);
   const locale = i18n.resolvedLanguage || i18n.language;
 
   const piaRows = useMemo(() => {
     const list = templateSettings?.outbounds;
     if (!list) return [];
     return list.flatMap((outbound, index) => {
-      if (!outbound?.tag?.startsWith?.('pia-')) return [];
-      return [{ index, tag: outbound.tag, hostname: piaHostnameOf(outbound) }];
+      const hostname = piaHostnameOf(outbound);
+      if (!hostname && !outbound?.tag?.startsWith?.('pia-')) return [];
+      return [{ index, tag: outbound.tag, hostname }];
     });
   }, [templateSettings?.outbounds]);
 
@@ -179,71 +205,104 @@ export default function PiaModal({
     methods.setValue('hostname', filteredServers.length > 0 ? filteredServers[0].hostname : null);
   }, [filteredServers, methods]);
 
-  const fetchCountries = useCallback(async () => {
+  const clearAccountState = useCallback(() => {
+    setPiaData(null);
+    setCountries([]);
+    setRegions([]);
+    setServers([]);
+    methods.reset(EMPTY);
+  }, [methods]);
+
+  const fetchCountries = useCallback(async (session: number) => {
     const msg = await HttpUtil.post<PiaCountry[]>('/panel/api/xray/pia/countries');
+    if (sessionRef.current !== session) return;
     if (msg?.success && Array.isArray(msg.obj)) setCountries(msg.obj);
   }, []);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const msg = await HttpUtil.post<PiaAccount | null>('/panel/api/xray/pia/data');
-      if (msg?.success) {
-        const next = msg.obj ?? null;
-        setPiaData(next);
-        if (next) await fetchCountries();
+  const loadSession = useCallback(
+    async (session: number) => {
+      setLoading(true);
+      try {
+        const msg = await HttpUtil.post<PiaAccount | null>('/panel/api/xray/pia/data');
+        if (sessionRef.current !== session) return;
+        if (!msg?.success || !msg.obj) {
+          clearAccountState();
+          return;
+        }
+        setPiaData(msg.obj);
+        await fetchCountries(session);
+      } catch {
+        if (sessionRef.current !== session) return;
+        clearAccountState();
+      } finally {
+        if (sessionRef.current === session) setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [fetchCountries]);
+    },
+    [clearAccountState, fetchCountries],
+  );
 
   useEffect(() => {
+    const session = ++sessionRef.current;
     if (!open) return;
-    let cancelled = false;
-    void (async () => {
-      await fetchData();
-      if (cancelled) return;
-    })();
+    void loadSession(session);
     return () => {
-      cancelled = true;
+      sessionRef.current += 1;
     };
-  }, [open, fetchData]);
+  }, [open, loadSession]);
 
   async function login() {
+    const session = sessionRef.current;
     setLoading(true);
     try {
       const msg = await HttpUtil.post<PiaAccount>('/panel/api/xray/pia/reg', {
         username: methods.getValues('username'),
         password: methods.getValues('password'),
+        autoRenew: Boolean(methods.getValues('autoRenew')),
       });
+      if (sessionRef.current !== session) return;
       if (msg?.success && msg.obj) {
         setPiaData(msg.obj);
         methods.setValue('password', '');
-        await fetchCountries();
+        methods.setValue('autoRenew', false);
+        await fetchCountries(session);
       }
     } finally {
-      setLoading(false);
+      if (sessionRef.current === session) setLoading(false);
+    }
+  }
+
+  async function disableRenewal() {
+    const session = sessionRef.current;
+    setLoading(true);
+    try {
+      const msg = await HttpUtil.post<PiaAccount>('/panel/api/xray/pia/disableRenewal');
+      if (sessionRef.current !== session) return;
+      if (msg?.success && msg.obj) {
+        setPiaData(msg.obj);
+      }
+    } finally {
+      if (sessionRef.current === session) setLoading(false);
     }
   }
 
   async function logout() {
+    const session = sessionRef.current;
     setLoading(true);
     try {
       const msg = await HttpUtil.post('/panel/api/xray/pia/del');
+      if (sessionRef.current !== session) return;
       if (msg?.success) {
-        setPiaData(null);
-        methods.reset(EMPTY);
-        setCountries([]);
-        setRegions([]);
-        setServers([]);
+        clearAccountState();
       }
     } finally {
-      setLoading(false);
+      if (sessionRef.current === session) setLoading(false);
     }
   }
 
   async function fetchServers(newCountryCode: string) {
+    const session = sessionRef.current;
+    const wanted = () =>
+      sessionRef.current === session && methods.getValues('countryCode') === newCountryCode;
     setLoading(true);
     setServers([]);
     setRegions([]);
@@ -254,64 +313,65 @@ export default function PiaModal({
         '/panel/api/xray/pia/servers',
         { countryCode: newCountryCode },
       );
-      if (!msg?.success || !msg.obj) return;
+      if (!wanted() || !msg?.success || !msg.obj) return;
       const nextRegions = msg.obj.regions || [];
       const nextServers = msg.obj.servers || [];
       setRegions(nextRegions);
       setServers(nextServers);
       if (nextServers.length === 0) messageApi.warning(t('pages.xray.pia.noServers'));
     } finally {
-      setLoading(false);
+      if (wanted()) setLoading(false);
     }
   }
 
-  async function provisionOutbound(
-    selectedHostname: string,
-  ): Promise<Record<string, unknown> | null> {
+  async function provisionKey(selectedHostname: string, session: number): Promise<PiaKey | null> {
     if (!selectedHostname) return null;
     const msg = await HttpUtil.post<PiaKey>('/panel/api/xray/pia/addKey', {
       hostname: selectedHostname,
     });
-    if (!msg?.success) return null;
+    if (sessionRef.current !== session || !msg?.success) return null;
     if (!msg.obj?.secretKey || !msg.obj.publicKey || !msg.obj.endpoint || !msg.obj.address) {
       messageApi.error(t('pages.xray.pia.provisionFailed'));
       return null;
     }
-    return buildPiaOutbound(msg.obj);
+    return msg.obj;
   }
 
   async function addOutbound() {
     const selected = methods.getValues('hostname');
     if (!selected || selectedAlreadyAdded) return;
+    const session = sessionRef.current;
     setLoading(true);
     try {
-      const ob = await provisionOutbound(selected);
-      if (!ob) return;
+      const key = await provisionKey(selected, session);
+      if (sessionRef.current !== session || !key) return;
+      const ob = buildPiaOutbound(key);
       const tag = typeof ob.tag === 'string' ? ob.tag : '';
       if (tag && templateSettings?.outbounds?.some((outbound) => outbound?.tag === tag)) return;
       onAddOutbound(ob);
       messageApi.success(t('pages.xray.pia.outboundAdded'));
     } finally {
-      setLoading(false);
+      if (sessionRef.current === session) setLoading(false);
     }
   }
 
   async function resetOutbound(index: number, selectedHostname: string) {
-    if (!selectedHostname) return;
+    const existing = templateSettings?.outbounds?.[index];
+    if (!selectedHostname || !existing?.tag) return;
+    const session = sessionRef.current;
     setLoading(true);
     try {
-      const ob = await provisionOutbound(selectedHostname);
-      if (!ob) return;
-      const oldTag = templateSettings?.outbounds?.[index]?.tag;
+      const key = await provisionKey(selectedHostname, session);
+      if (sessionRef.current !== session || !key) return;
       onResetOutbound({
         index,
-        outbound: ob,
-        oldTag,
-        newTag: ob.tag as string,
+        outbound: renewPiaOutbound(existing, key),
+        oldTag: existing.tag,
+        newTag: existing.tag,
       });
       messageApi.success(t('pages.xray.pia.outboundUpdated'));
     } finally {
-      setLoading(false);
+      if (sessionRef.current === session) setLoading(false);
     }
   }
 
@@ -327,6 +387,7 @@ export default function PiaModal({
               wrapperCol={{ md: { span: 18 } }}
               className="mt-20"
             >
+              <p>{t('pages.xray.pia.renewalNotice')}</p>
               <FormField name="username" label={t('pages.xray.pia.username')}>
                 <Input placeholder={t('pages.xray.pia.username')} autoComplete="username" />
               </FormField>
@@ -336,15 +397,33 @@ export default function PiaModal({
                   autoComplete="current-password"
                 />
               </FormField>
-              <Button
-                type="primary"
-                className="mt-10"
-                loading={loading}
-                icon={<LoginOutlined aria-hidden />}
-                onClick={() => void login()}
-              >
-                {t('login')}
-              </Button>
+              <Form.Item wrapperCol={{ md: { offset: 6, span: 18 } }}>
+                <Checkbox
+                  data-testid="pia-auto-renew-checkbox"
+                  checked={autoRenew}
+                  onChange={(e) => methods.setValue('autoRenew', e.target.checked)}
+                >
+                  {t('pages.xray.pia.enableAutoRenew')}
+                </Checkbox>
+              </Form.Item>
+              <Space className="mt-10" wrap>
+                <Button
+                  type="primary"
+                  loading={loading}
+                  icon={<LoginOutlined aria-hidden />}
+                  onClick={() => void login()}
+                >
+                  {t('login')}
+                </Button>
+                <Button
+                  danger
+                  loading={loading}
+                  data-testid="pia-clear-credentials"
+                  onClick={() => void logout()}
+                >
+                  {t('pages.xray.pia.clearSavedCredentials')}
+                </Button>
+              </Space>
             </Form>
           ) : (
             <>
@@ -353,6 +432,31 @@ export default function PiaModal({
                   <tr className="row-odd">
                     <td>{t('pages.xray.pia.account')}</td>
                     <td>{piaData.accountHint || piaData.username}</td>
+                  </tr>
+                  <tr>
+                    <td>{t('pages.xray.pia.automaticRenewal')}</td>
+                    <td data-testid="pia-auto-renew">
+                      {t(
+                        piaData.autoRenew
+                          ? 'pages.xray.pia.renewalEnabled'
+                          : piaData.encryptionEnabled === false
+                            ? 'pages.xray.pia.renewalUnavailable'
+                            : 'pages.xray.pia.renewalDisabled',
+                      )}
+                      {piaData.autoRenew && (
+                        <div>
+                          <Button
+                            size="small"
+                            className="mt-8"
+                            loading={loading}
+                            data-testid="pia-disable-renewal"
+                            onClick={() => void disableRenewal()}
+                          >
+                            {t('pages.xray.pia.disableRenewal')}
+                          </Button>
+                        </div>
+                      )}
+                    </td>
                   </tr>
                 </tbody>
               </table>

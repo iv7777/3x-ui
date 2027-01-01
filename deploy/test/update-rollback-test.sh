@@ -21,7 +21,7 @@ if [[ "$1" == "is-active" ]]; then [[ "${STUB_ACTIVE:-1}" == "1" ]]; else exit 0
 STUB
 cat > "$T/stubs/curl" << 'STUB'
 #!/usr/bin/env bash
-# Serves update.sh's downloads from the test tree: the release archive, x-ui.sh, and a 404 for the checksum.
+# Serves update.sh's downloads from the test tree: the release archive and its checksum.
 out="" want_code="" url=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 case "$url" in
-    *.sha256) [[ -n "$want_code" ]] && printf 404; exit 0 ;;
+    *.sha256) sha256sum "$STUB_TARBALL" > "$out" ;;
     *.tar.gz)
         [[ -s "${STUB_TARBALL:-}" ]] || exit 22
         cp "$STUB_TARBALL" "$out" ;;
@@ -197,7 +197,7 @@ make_running_install() {
 run_update() { # update_x-ui exits through _fail, so run it here and report its status
     config_after_update() { :; }
     setup_fail2ban() { :; }
-    ( update_x-ui ) > "$T/update.out" 2>&1
+    ( prepare_update_environment; update_x-ui ) > "$T/update.out" 2>&1
 }
 
 case_update_succeeds() {
@@ -219,7 +219,7 @@ case_migration_failure_rolls_back() {
     expect "old binary is back" "1.0.0" "$("$XUI_MAIN_FOLDER/x-ui" -v)"
     expect "old management script is back" "old-management-script" "$(cat "$XUI_BIN_LINK")"
     expect "database is back" "db-old" "$(cat "$XUI_DB_FOLDER/x-ui.db")"
-    expect "the failure says why" "yes" "$(grep -q 'could not migrate the database' "$T/update.out" && echo yes || echo no)"
+    expect "the failure says why" "yes" "$(grep -q 'Database migration failed' "$T/update.out" && echo yes || echo no)"
 }
 
 case_unhealthy_service_rolls_back() {
@@ -231,14 +231,25 @@ case_unhealthy_service_rolls_back() {
     expect "the failure says why" "yes" "$(grep -q 'did not stay running' "$T/update.out" && echo yes || echo no)"
 }
 
-case_broken_archive_rolls_back() {
+case_broken_archive_never_stops_the_panel() {
     make_running_install
     build_release 0
     echo "not a tarball" > "$STUB_TARBALL"
     run_update
     expect "update fails" "2" "$?"
+    expect "old binary is still there" "1.0.0" "$("$XUI_MAIN_FOLDER/x-ui" -v)"
+    expect "the service was never stopped" "no" "$(grep -q '^stop x-ui' "$STUB_LOG" && echo yes || echo no)"
+}
+
+case_failed_install_rolls_back() {
+    make_running_install
+    build_release 0
+    _install_xui_service_unit() { return 1; }
+    run_update
+    expect "update fails" "2" "$?"
     expect "old binary is back" "1.0.0" "$("$XUI_MAIN_FOLDER/x-ui" -v)"
     expect "old xray is back" "xray-old" "$(cat "$XUI_MAIN_FOLDER/bin/xray-linux-$(arch)")"
+    expect "the service runs again" "start x-ui" "$(tail -1 "$STUB_LOG")"
 }
 
 # Loads rollback() and its helpers from x-ui.sh without running the management script.
@@ -292,7 +303,8 @@ run_case "service health check" case_health_check
 run_case "a good update installs the new version and keeps a backup" case_update_succeeds
 run_case "a failing migration restores the previous version" case_migration_failure_rolls_back
 run_case "a service that does not stay up restores the previous version" case_unhealthy_service_rolls_back
-run_case "a broken archive restores the previous version" case_broken_archive_rolls_back
+run_case "a broken archive leaves the running version alone" case_broken_archive_never_stops_the_panel
+run_case "a step that fails after the old files are gone restores them" case_failed_install_rolls_back
 run_case "x-ui rollback restores a backup update.sh wrote" case_menu_rollback_restores_a_backup
 run_case "x-ui rollback can be declined" case_menu_rollback_cancel_changes_nothing
 run_case "x-ui rollback with no backups says so" case_menu_rollback_without_backups

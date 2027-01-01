@@ -30,7 +30,26 @@ func setupConflictDB(t *testing.T) {
 
 	dbDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
+	restoreSessionDrop := snapshotSessionDropState(t)
+	t.Cleanup(restoreSessionDrop)
 	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+}
+
+// snapshotSessionDropState keeps a test's cutoff requests inside that test.
+func snapshotSessionDropState(t *testing.T) func() {
+	t.Helper()
+	sessionDropMu.Lock()
+	pending, process := pendingXraySessionDrop.Load(), pendingDropProcess.Load()
+	requested, covered := sessionDropRequestedGen.Load(), sessionDropCoveredGen.Load()
+	sessionDropMu.Unlock()
+	return func() {
+		sessionDropMu.Lock()
+		pendingXraySessionDrop.Store(pending)
+		pendingDropProcess.Store(process)
+		sessionDropRequestedGen.Store(requested)
+		sessionDropCoveredGen.Store(covered)
+		sessionDropMu.Unlock()
+	}
 }
 
 func seedInboundConflict(t *testing.T, tag, listen string, port int, protocol model.Protocol, streamSettings, settings string) {
@@ -49,6 +68,9 @@ func seedInboundConflictNode(t *testing.T, tag, listen string, port int, protoco
 		StreamSettings: streamSettings,
 		Settings:       settings,
 		NodeID:         nodeID,
+	}
+	if nodeID != nil {
+		in.OriginNodeGuid = synthNodeGuid(*nodeID)
 	}
 	if err := database.GetDB().Create(in).Error; err != nil {
 		t.Fatalf("seed inbound %s: %v", tag, err)
@@ -69,6 +91,10 @@ func TestInboundTransports(t *testing.T) {
 		{"vless empty stream defaults to tcp", model.VLESS, ``, ``, transportTCP},
 		{"vless garbage stream stays tcp", model.VLESS, `not json`, ``, transportTCP},
 
+		// The core serves XHTTP over QUIC when TLS offers h3 alone, and over TCP otherwise.
+		{"xhttp h3 alone is udp", model.VLESS, `{"network":"xhttp","security":"tls","tlsSettings":{"alpn":["h3"]}}`, ``, transportUDP},
+		{"xhttp h3 beside h2 is tcp", model.VLESS, `{"network":"xhttp","security":"tls","tlsSettings":{"alpn":["h3","h2"]}}`, ``, transportTCP},
+
 		{"vmess default tcp", model.VMESS, `{"network":"tcp"}`, ``, transportTCP},
 		{"trojan grpc is tcp", model.Trojan, `{"network":"grpc"}`, ``, transportTCP},
 
@@ -85,6 +111,8 @@ func TestInboundTransports(t *testing.T) {
 		{"shadowsocks tcp,udp", model.Shadowsocks, ``, `{"network":"tcp,udp"}`, transportTCP | transportUDP},
 		{"shadowsocks udp only", model.Shadowsocks, ``, `{"network":"udp"}`, transportUDP},
 		{"shadowsocks tcp only", model.Shadowsocks, ``, `{"network":"tcp"}`, transportTCP},
+		// The core hands the proxy's TCP side to the transport, which opens its own socket.
+		{"shadowsocks tcp over kcp is udp", model.Shadowsocks, `{"network":"kcp"}`, `{"network":"tcp"}`, transportUDP},
 		{"shadowsocks empty network falls back to streamSettings", model.Shadowsocks, `{"network":"tcp"}`, `{}`, transportTCP},
 
 		{"mixed udp on", model.Mixed, `{"network":"tcp"}`, `{"udp":true}`, transportTCP | transportUDP},
@@ -1000,6 +1028,7 @@ func TestCheckPortConflict_V6OnlyWildcardLeavesIPv4AddressFree(t *testing.T) {
 	}{
 		{"dual-stack", `{"network":"tcp"}`, true},
 		{"v6only", `{"network":"tcp","sockopt":{"v6only":true}}`, false},
+		{"V6Only as the inbound form saves it", `{"network":"tcp","sockopt":{"V6Only":true}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupConflictDB(t)

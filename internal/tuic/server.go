@@ -23,7 +23,7 @@ import (
 )
 
 // Server is an in-process native Go TUIC v5 server terminating QUIC
-// and bridging decrypted TCP/UDP into a local SOCKS5 inbound.
+// and bridging decrypted TCP/UDP into a loopback inbound of Xray.
 type Server struct {
 	id                int
 	tag               atomic.Pointer[string]
@@ -36,7 +36,7 @@ type Server struct {
 	pendingUdpBudget      pendingUdpBudget
 
 	users *UserRegistry
-	relay *SocksRelay
+	relay *Relay
 
 	tlsConfig     *tls.Config
 	quicConfig    *quic.Config
@@ -62,7 +62,7 @@ type Server struct {
 }
 
 // NewServer creates a new TUIC v5 Server instance.
-func NewServer(inst Instance, relay *SocksRelay) (*Server, error) {
+func NewServer(inst Instance, relay *Relay) (*Server, error) {
 	if err := ValidateClients(inst.Clients); err != nil {
 		return nil, err
 	}
@@ -644,14 +644,14 @@ func (s *Server) handleBiStream(
 			s.logLimited(tuicLogWarn, "tcp-relay", 30*time.Second, "TCP relay failed: invalid target address")
 			return
 		}
-		socksConn, err := s.relay.DialTCP(ctx, user.Email, target)
+		relayConn, err := s.relay.DialTCP(ctx, user.Email, target)
 		if err != nil {
 			s.logLimited(tuicLogWarn, "tcp-relay", 30*time.Second, "TCP relay failed: %v", err)
 			return
 		}
 		s.logf(tuicLogInfo, "TCP relay started")
 
-		PipeBiDirectionalContext(ctx, tcpRelayStream{stream}, socksConn, &user.Traffic.BytesUp, &user.Traffic.BytesDown)
+		PipeBiDirectionalContext(ctx, tcpRelayStream{stream}, relayConn, &user.Traffic.BytesUp, &user.Traffic.BytesDown)
 		s.logf(tuicLogDebug, "TCP relay closed")
 	}
 }
@@ -668,7 +668,7 @@ const (
 )
 
 type udpRelaySession struct {
-	relay             *SocksUDPSession
+	relay             *UDPSession
 	responseTransport uint8
 }
 
@@ -691,8 +691,8 @@ type packetReassembler struct {
 const MaxTimeoutSeconds = 86400
 
 const (
-	maxSafeUdpRelayPacketSize   = maxSocksUdpDatagramSize - 262
-	maxLegacyUdpRelayPacketSize = maxSocksUdpDatagramSize
+	maxSafeUdpRelayPacketSize   = maxUdpDatagramSize - 262
+	maxLegacyUdpRelayPacketSize = maxUdpDatagramSize
 	maxUdpRelayPacketSize       = maxSafeUdpRelayPacketSize
 	maxPendingPacketAssemblies  = 32
 	packetAssemblyTimeout       = 10 * time.Second
@@ -1041,11 +1041,15 @@ func (s *Server) sendUDPPacketFragments(
 			if err != nil {
 				return err
 			}
-			if _, err := stream.Write(frame.Bytes()); err != nil {
-				stream.CancelWrite(0)
-				return err
+			_, err = stream.Write(frame.Bytes())
+			if err == nil {
+				err = stream.Close()
 			}
-			if err := finishResponseStream(stream); err != nil {
+			if err != nil {
+				if peerStoppedStream(stream) {
+					return nil
+				}
+				stream.CancelWrite(0)
 				return err
 			}
 			continue
@@ -1057,13 +1061,11 @@ func (s *Server) sendUDPPacketFragments(
 	return nil
 }
 
-// A Close that fails on an already-ended stream means the client read its response and sent
-// STOP_SENDING; the packet was delivered, so it must not stop the association's response loop.
-func finishResponseStream(stream *quic.SendStream) error {
-	if err := stream.Close(); err != nil && stream.Context().Err() == nil {
-		return err
-	}
-	return nil
+// peerStoppedStream reports a STOP_SENDING: the peer dropped that one packet, while its
+// association lives on. Close reports it untyped, so the stream's own cause is read.
+func peerStoppedStream(stream *quic.SendStream) bool {
+	var stopped *quic.StreamError
+	return errors.As(context.Cause(stream.Context()), &stopped) && stopped.Remote
 }
 
 // Close gracefully stops the server and releases all network resources.

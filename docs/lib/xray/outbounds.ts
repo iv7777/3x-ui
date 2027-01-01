@@ -1,7 +1,7 @@
 // Pure builders for Xray outbound objects, matching the wire shapes 3x-ui
 // emits (internal/util/link/outbound.go + the panel's outbound-defaults.ts):
-//   - every proxy protocol uses the FLAT settings form {address,port,...credentials};
-//     xray-core 26.12.22 refuses the nested vnext/servers lists.
+//   - every proxy protocol uses the FLAT settings form {address,port,...};
+//     Xray-core 26.12.22 refuses the nested "vnext"/"servers" lists.
 //   - freedom/blackhole use empty settings.
 //   - wireguard/warp use {secretKey,address,peers:[...],mtu}.
 // No React/DOM imports — unit-tested in Node.
@@ -168,15 +168,12 @@ function buildSettings(o: OutboundInput): Record<string, unknown> {
       };
     case 'socks':
     case 'http': {
-      const settings: Record<string, unknown> = {
-        address: s?.address ?? '',
-        port: toPort(s?.port),
-      };
+      const server: Record<string, unknown> = { address: s?.address ?? '', port: toPort(s?.port) };
       if (s?.username) {
-        settings.user = s.username;
-        settings.pass = s.password ?? '';
+        server.user = s.username;
+        server.pass = s.password ?? '';
       }
-      return settings;
+      return server;
     }
     case 'wireguard':
     case 'warp':

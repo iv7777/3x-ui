@@ -5,9 +5,20 @@ import { z } from 'zod';
 import { HttpUtil, Msg } from '@/utils';
 import { parseMsg } from '@/utils/zodValidate';
 import { keys } from '@/api/queryKeys';
+import {
+  dialerProxyRefs,
+  isOutboundDisabled,
+  externalOutboundsOf,
+  resolveOutboundAvailability,
+  runningOutbounds,
+  type ExternalOutbounds,
+} from '@/lib/xray/outbound-availability';
+import { parseTemplateJson } from '@/lib/xray/json-error';
+import { dialsOverQuic } from '@/lib/xray/protocol-capabilities';
 import { isOutboundProtocol } from '@/schemas/primitives';
 import {
   OutboundTrafficListSchema,
+  OpenVPNStatusMapSchema,
   OutboundTestResultListSchema,
   XrayConfigPayloadSchema,
   XraySettingsValueSchema,
@@ -26,19 +37,38 @@ function normalizeOutboundTestUrl(url: string) {
   return url || DEFAULT_TEST_URL;
 }
 
+function hasActiveOpenVPNOutbound(outbounds: unknown): boolean {
+  if (!Array.isArray(outbounds)) return false;
+  return outbounds.some((outbound) => {
+    if (!isOutboundProtocol(outbound, 'openvpn') || isOutboundDisabled(outbound)) return false;
+    const settings = (outbound as { settings?: unknown }).settings;
+    return !(
+      settings != null &&
+      typeof settings === 'object' &&
+      (settings as { disabled?: unknown }).disabled === true
+    );
+  });
+}
+
 // The core lowercases a protocol id and a transport name before resolving
 // either, so "WireGuard"/"KCP" still build a UDP handler a TCP dial misreports.
 export function isUdpOutbound(outbound: unknown): boolean {
   const o = outbound as
-    | { protocol?: unknown; streamSettings?: { network?: unknown } }
+    | {
+        protocol?: unknown;
+        streamSettings?: { network?: unknown; tlsSettings?: { alpn?: unknown } };
+      }
     | null
     | undefined;
   const rawNetwork = o?.streamSettings?.network;
   const network = typeof rawNetwork === 'string' ? rawNetwork.toLowerCase() : '';
+  const alpn = o?.streamSettings?.tlsSettings?.alpn;
   return (
     isOutboundProtocol(o, 'wireguard') ||
     isOutboundProtocol(o, 'hysteria') ||
     isOutboundProtocol(o, 'amneziawg') ||
+    isOutboundProtocol(o, 'openvpn') ||
+    (isOutboundProtocol(o, 'masque') && dialsOverQuic('masque', Array.isArray(alpn) ? alpn : [])) ||
     network === 'hysteria' ||
     network === 'kcp' ||
     // The core resolves "kcp" and "mkcp" to the same mKCP transport.
@@ -53,10 +83,138 @@ export type { OutboundTrafficRow, OutboundTestResult };
 
 export type XraySettingsValue = z.infer<typeof XraySettingsValueSchema>;
 
+// A probe through a disabled outbound would report a server the core does not run.
+function testableTemplateOutbounds(
+  settings: XraySettingsValue | null,
+  external: ExternalOutbounds,
+) {
+  return runningOutbounds(
+    settings?.outbounds ?? [],
+    resolveOutboundAvailability(settings, external),
+  );
+}
+
+type ProbeTarget = { tag?: unknown; protocol?: unknown };
+
+/** The tested outbounds, then every outbound that they are chained through. */
+function dialerProxyChain(
+  tested: readonly unknown[],
+  template: readonly unknown[],
+  subscribed: readonly unknown[],
+): unknown[] {
+  const chain = [...tested];
+  for (const outbound of chain) {
+    for (const { tag } of dialerProxyRefs(outbound)) {
+      const carriesTag = (o: unknown) => (o as { tag?: unknown } | null)?.tag === tag;
+      const hop = template.find(carriesTag) ?? subscribed.find(carriesTag);
+      if (hop && !chain.includes(hop)) chain.push(hop);
+    }
+  }
+  return chain;
+}
+
+/** The template, plus the subscription outbounds that a tested one is chained through. */
+function probeContext(
+  tested: unknown[],
+  template: unknown[],
+  subscribed: readonly unknown[],
+): unknown[] {
+  const hops = dialerProxyChain(tested, template, subscribed).slice(tested.length);
+  return [...template, ...hops.filter((hop) => !template.includes(hop))];
+}
+
+interface ProbeSurroundings {
+  template: readonly unknown[];
+  subscribed: readonly unknown[];
+  dns: unknown;
+}
+
+/** A name server that the core asks through an outbound, unlike the system's and the "+local" ones. */
+function hasRoutedNameServer(dns: unknown): boolean {
+  const servers = (dns as { servers?: unknown } | null | undefined)?.servers;
+  if (!Array.isArray(servers)) return false;
+  return servers.some((server: unknown) => {
+    const address = (server as { address?: unknown } | null)?.address ?? server;
+    return typeof address === 'string' && !/^(localhost$|fakedns$|\w+\+local:)/i.test(address);
+  });
+}
+
+/** Whether the core itself looks names up for this outbound; at any depth, as dialerProxyRefs. */
+function resolvesInCore(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  return Object.entries(value).some(([key, child]) =>
+    /^(domain|target)strategy$/i.test(key) && typeof child === 'string'
+      ? !/^(asis)?$/i.test(child)
+      : resolvesInCore(child),
+  );
+}
+
+/** A server answers only the latest device with a key, so this probe stalls the running tunnel. */
+export function probeStartsWireguard(
+  outbound: unknown,
+  mode: string,
+  { template, subscribed, dns }: ProbeSurroundings,
+): boolean {
+  // The panel refuses an outbound without a tag before it starts a core.
+  if (!(outbound as ProbeTarget | null)?.tag) return false;
+  if (mode === 'tcp' && !isUdpOutbound(outbound)) return false;
+  const used = dialerProxyChain([outbound], template, subscribed);
+  // The probe has no rule for the core's own DNS, so a lookup leaves by the first outbound.
+  if (hasRoutedNameServer(dns) && used.some(resolvesInCore)) {
+    used.push(...dialerProxyChain(template.slice(0, 1), template, subscribed));
+  }
+  return used.some((o) => isOutboundProtocol(o as ProbeTarget, 'wireguard'));
+}
+
+/** What "Test all" probes in each lane, and the WireGuard outbounds that it leaves out. */
+export function testAllQueues(
+  settings: XraySettingsValue | null,
+  external: ExternalOutbounds,
+  subscribed: readonly unknown[],
+  mode: string,
+) {
+  const template = testableTemplateOutbounds(settings, external);
+  const surroundings = { template, subscribed, dns: settings?.dns };
+  const queues = {
+    tcp: [] as ProbeTarget[],
+    // HTTP batches stay homogeneous (all template or all subscription) so a
+    // tag shared between a template and a subscription outbound can't collide.
+    httpTemplate: [] as ProbeTarget[],
+    httpSubscribed: [] as ProbeTarget[],
+    wireguard: [] as ProbeTarget[],
+  };
+  const enqueue = (ob: ProbeTarget, httpQueue: ProbeTarget[]) => {
+    if (
+      isOutboundProtocol(ob, 'blackhole') ||
+      isOutboundProtocol(ob, 'loopback') ||
+      ob?.tag === 'blocked'
+    ) {
+      return;
+    }
+    // freedom ("direct") and dns aren't proxies — skip them in every mode.
+    if (isOutboundProtocol(ob, 'freedom') || isOutboundProtocol(ob, 'dns')) return;
+    if (probeStartsWireguard(ob, mode, surroundings)) queues.wireguard.push(ob);
+    else if (mode !== 'tcp' || isUdpOutbound(ob)) httpQueue.push(ob);
+    else queues.tcp.push(ob);
+  };
+  template.forEach((ob) => enqueue(ob, queues.httpTemplate));
+  runningOutbounds(
+    subscribed as readonly ProbeTarget[],
+    resolveOutboundAvailability(settings, external),
+  ).forEach((ob) => enqueue(ob, queues.httpSubscribed));
+  return queues;
+}
+
 export interface OutboundTestState {
   testing?: boolean;
   result?: OutboundTestResult | null;
   mode?: string;
+}
+
+// A result describes the configuration that was probed, not a row: delete and
+// reorder keep it on its outbound, and an edit retires it.
+export function outboundTestKey(outbound: unknown): string {
+  return JSON.stringify(outbound);
 }
 
 export type SetTemplate = (
@@ -76,25 +234,18 @@ export interface UseXraySettingResult {
   setOutboundTestUrl: (v: string) => void;
   inboundTags: string[];
   clientReverseTags: string[];
+  externalOutbounds: ExternalOutbounds;
   subscriptionOutbounds: unknown[];
   subscriptionOutboundTags: string[];
+  openvpnEnabled: boolean;
+  openvpnStatuses: XrayConfigPayload['openvpnStatuses'];
   outboundsTraffic: OutboundTrafficRow[];
-  outboundTestStates: Record<number, OutboundTestState>;
-  subscriptionTestStates: Record<string, OutboundTestState>;
+  outboundTestStates: Record<string, OutboundTestState>;
   testingAll: boolean;
   fetchAll: () => Promise<void>;
   fetchOutboundsTraffic: () => Promise<void>;
   resetOutboundsTraffic: (tag: string) => Promise<void>;
-  testOutbound: (
-    index: number,
-    outbound: unknown,
-    mode?: string,
-  ) => Promise<OutboundTestResult | null>;
-  testSubscriptionOutbound: (
-    tag: string,
-    outbound: unknown,
-    mode?: string,
-  ) => Promise<OutboundTestResult | null>;
+  testOutbound: (outbound: unknown, mode?: string) => Promise<OutboundTestResult | null>;
   testAllOutbounds: (mode?: string) => Promise<void>;
   saveAll: () => Promise<void>;
   resetToDefault: () => Promise<void>;
@@ -145,6 +296,28 @@ export function useXraySetting(): UseXraySettingResult {
     queryFn: fetchOutboundsTraffic,
     staleTime: Infinity,
   });
+  const hasConfiguredOpenVPN = hasActiveOpenVPNOutbound(configQuery.data?.xraySetting?.outbounds);
+  const openvpnStatusActive = Boolean(
+    configQuery.data?.openvpnEnabled &&
+    (hasConfiguredOpenVPN || Object.keys(configQuery.data.openvpnStatuses ?? {}).length > 0),
+  );
+  const openvpnStatusQuery = useQuery({
+    queryKey: keys.xray.openvpnStatus(),
+    queryFn: async () => {
+      const msg = await HttpUtil.get('/panel/api/xray/openvpnStatus', undefined, { silent: true });
+      if (!msg?.success) throw new Error(msg?.msg || 'Failed to fetch OpenVPN status');
+      return parseMsg(msg, OpenVPNStatusMapSchema, 'xray/openvpnStatus', { strict: true }).obj;
+    },
+    enabled: openvpnStatusActive,
+    refetchInterval: (query) => {
+      if (hasConfiguredOpenVPN) return 5000;
+      const live =
+        query.state.dataUpdatedAt >= configQuery.dataUpdatedAt && query.state.data != null
+          ? query.state.data
+          : configQuery.data?.openvpnStatuses;
+      return Object.keys(live ?? {}).length > 0 ? 5000 : false;
+    },
+  });
 
   const [xraySetting, setXraySettingState] = useState('');
   const [templateSettings, setTemplateSettingsState] = useState<XraySettingsValue | null>(null);
@@ -154,19 +327,15 @@ export function useXraySetting(): UseXraySettingResult {
   const config = configQuery.data;
   const inboundTags = useMemo(() => config?.inboundTags || [], [config]);
   const clientReverseTags = useMemo(() => config?.clientReverseTags || [], [config]);
+  const externalOutbounds = useMemo(() => externalOutboundsOf(config), [config]);
   const subscriptionOutbounds = useMemo<unknown[]>(
     () => config?.subscriptionOutbounds || [],
     [config],
   );
   const subscriptionOutboundTags = useMemo(() => config?.subscriptionOutboundTags || [], [config]);
-  const [outboundTestStates, setOutboundTestStates] = useState<Record<number, OutboundTestState>>(
+  const [outboundTestStates, setOutboundTestStates] = useState<Record<string, OutboundTestState>>(
     {},
   );
-  // Subscription outbounds aren't in templateSettings.outbounds, so their test
-  // results are keyed by tag rather than by index.
-  const [subscriptionTestStates, setSubscriptionTestStates] = useState<
-    Record<string, OutboundTestState>
-  >({});
   const [testingAll, setTestingAll] = useState(false);
 
   const syncingRef = useRef(false);
@@ -176,6 +345,7 @@ export function useXraySetting(): UseXraySettingResult {
   const savedOutboundTestUrlRef = useRef(savedOutboundTestUrl);
   const templateSettingsRef = useRef<XraySettingsValue | null>(null);
   const subscriptionOutboundsRef = useRef<unknown[]>([]);
+  const externalOutboundsRef = useRef<ExternalOutbounds>({});
 
   const [syncedConfig, setSyncedConfig] = useState<XrayConfigPayload | undefined>();
 
@@ -186,6 +356,7 @@ export function useXraySetting(): UseXraySettingResult {
     savedOutboundTestUrlRef.current = savedOutboundTestUrl;
     templateSettingsRef.current = templateSettings;
     subscriptionOutboundsRef.current = subscriptionOutbounds;
+    externalOutboundsRef.current = externalOutbounds;
   });
 
   // Adopt a fetched config during render, so the editor never paints one frame
@@ -212,14 +383,14 @@ export function useXraySetting(): UseXraySettingResult {
   const setXraySetting = useCallback((next: string) => {
     setXraySettingState(next);
     if (syncingRef.current) return;
-    try {
-      const parsed = JSON.parse(next);
-      syncingRef.current = true;
-      setTemplateSettingsState(parsed);
-      syncingRef.current = false;
-    } catch {
-      /* ignore — wait for user to finish */
-    }
+    // Text that does not read yet is still being typed; the save names what is wrong with it.
+    const parsed = parseTemplateJson(next, '');
+    if (!parsed.ok) return;
+    // The tabs get the shapes a load gives them, not every one the core accepts.
+    const known = XraySettingsValueSchema.safeParse(parsed.value);
+    syncingRef.current = true;
+    setTemplateSettingsState(known.success ? known.data : (parsed.value as XraySettingsValue));
+    syncingRef.current = false;
   }, []);
 
   const setTemplateSettings: SetTemplate = useCallback((nextOrFn) => {
@@ -243,7 +414,10 @@ export function useXraySetting(): UseXraySettingResult {
   }, []);
 
   const fetchAll = useCallback(async () => {
-    await queryClient.invalidateQueries({ queryKey: keys.xray.config() });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: keys.xray.config() }),
+      queryClient.invalidateQueries({ queryKey: keys.xray.openvpnStatus() }),
+    ]);
   }, [queryClient]);
 
   const fetchOutboundsTrafficCb = useCallback(async () => {
@@ -265,6 +439,7 @@ export function useXraySetting(): UseXraySettingResult {
       setSavedXraySetting(sentXraySetting);
       setSavedOutboundTestUrl(sentTestUrl);
       queryClient.invalidateQueries({ queryKey: keys.xray.config() });
+      queryClient.invalidateQueries({ queryKey: keys.xray.openvpnStatus() });
     },
   });
 
@@ -314,7 +489,13 @@ export function useXraySetting(): UseXraySettingResult {
       try {
         const raw = await HttpUtil.post('/panel/api/xray/testOutbounds', {
           outbounds: JSON.stringify(outbounds),
-          allOutbounds: JSON.stringify(templateSettingsRef.current?.outbounds || []),
+          allOutbounds: JSON.stringify(
+            probeContext(
+              outbounds,
+              testableTemplateOutbounds(templateSettingsRef.current, externalOutboundsRef.current),
+              subscriptionOutboundsRef.current,
+            ),
+          ),
           mode: effMode,
         });
         const msg = parseMsg(raw, OutboundTestResultListSchema, 'xray/testOutbounds');
@@ -331,32 +512,16 @@ export function useXraySetting(): UseXraySettingResult {
   );
 
   const testOutbound = useCallback(
-    async (index: number, outbound: unknown, mode = 'tcp'): Promise<OutboundTestResult | null> => {
+    async (outbound: unknown, mode = 'tcp'): Promise<OutboundTestResult | null> => {
       if (!outbound) return null;
+      const key = outboundTestKey(outbound);
       const effMode = mode === 'tcp' && isUdpOutbound(outbound) ? 'http' : mode;
       setOutboundTestStates((prev) => ({
         ...prev,
-        [index]: { testing: true, result: null, mode: effMode },
+        [key]: { testing: true, result: null, mode: effMode },
       }));
       const [result] = await postOutboundTestBatch([outbound], effMode);
-      setOutboundTestStates((prev) => ({ ...prev, [index]: { testing: false, result } }));
-      return result.success ? result : null;
-    },
-    [postOutboundTestBatch],
-  );
-
-  // Test a subscription outbound (not present in templateSettings.outbounds);
-  // results are keyed by tag in subscriptionTestStates.
-  const testSubscriptionOutbound = useCallback(
-    async (tag: string, outbound: unknown, mode = 'tcp'): Promise<OutboundTestResult | null> => {
-      if (!outbound || !tag) return null;
-      const effMode = mode === 'tcp' && isUdpOutbound(outbound) ? 'http' : mode;
-      setSubscriptionTestStates((prev) => ({
-        ...prev,
-        [tag]: { testing: true, result: null, mode: effMode },
-      }));
-      const [result] = await postOutboundTestBatch([outbound], effMode);
-      setSubscriptionTestStates((prev) => ({ ...prev, [tag]: { testing: false, result } }));
+      setOutboundTestStates((prev) => ({ ...prev, [key]: { testing: false, result } }));
       return result.success ? result : null;
     },
     [postOutboundTestBatch],
@@ -364,132 +529,61 @@ export function useXraySetting(): UseXraySettingResult {
 
   const testAllOutbounds = useCallback(
     async (mode = 'tcp') => {
-      // Template outbounds key their results by index (outboundTestStates);
-      // subscription outbounds aren't in the template, so they key by tag
-      // (subscriptionTestStates). Both go through the same probe endpoint.
-      const templateList = templateSettingsRef.current?.outbounds || [];
-      const subList = (subscriptionOutboundsRef.current || []) as Array<{
-        tag?: string;
-        protocol?: string;
-      }>;
-      if ((templateList.length === 0 && subList.length === 0) || testingAll) return;
+      const queues = testAllQueues(
+        templateSettingsRef.current,
+        externalOutboundsRef.current,
+        subscriptionOutboundsRef.current || [],
+        mode,
+      );
+      const probes = queues.tcp.length + queues.httpTemplate.length + queues.httpSubscribed.length;
+      if (probes === 0 || testingAll) return;
       setTestingAll(true);
       try {
-        type TcpEntry =
-          | { kind: 'tpl'; index: number; outbound: unknown }
-          | { kind: 'sub'; tag: string; outbound: unknown };
-        const tcpQueue: TcpEntry[] = [];
-        // HTTP batches stay homogeneous (all template or all subscription) so a
-        // tag shared between a template and a subscription outbound can't collide
-        // inside one batch, and each batch's results route to one state map.
         const probeMode = mode === 'real' ? 'real' : 'http';
-        const httpTplQueue: { index: number; outbound: unknown }[] = [];
-        const httpSubQueue: { tag: string; outbound: unknown }[] = [];
-        const enqueue = (
-          ob: { tag?: string; protocol?: string },
-          kind: 'tpl' | 'sub',
-          index: number,
-          tag: string,
-        ) => {
-          if (
-            isOutboundProtocol(ob, 'blackhole') ||
-            isOutboundProtocol(ob, 'loopback') ||
-            ob?.tag === 'blocked'
-          ) {
-            return;
-          }
-          // freedom ("direct") and dns aren't proxies — skip them in every mode.
-          if (isOutboundProtocol(ob, 'freedom') || isOutboundProtocol(ob, 'dns')) return;
-          if (kind === 'sub' && !tag) return;
-          const toHttp = mode !== 'tcp' || isUdpOutbound(ob);
-          if (kind === 'tpl') {
-            if (toHttp) httpTplQueue.push({ index, outbound: ob });
-            else tcpQueue.push({ kind: 'tpl', index, outbound: ob });
-          } else if (toHttp) {
-            httpSubQueue.push({ tag, outbound: ob });
-          } else {
-            tcpQueue.push({ kind: 'sub', tag, outbound: ob });
-          }
-        };
-        templateList.forEach((ob, i) => enqueue(ob, 'tpl', i, ''));
-        subList.forEach((ob) => enqueue(ob, 'sub', -1, typeof ob?.tag === 'string' ? ob.tag : ''));
-
         // TCP probes are dial-only and cheap server-side; per-item requests
-        // keep results landing one by one, each routed to its own state map.
+        // keep results landing one by one.
         const runTcpLane = async () => {
-          const queue = [...tcpQueue];
+          const queue = [...queues.tcp];
           const worker = async () => {
             while (queue.length > 0) {
-              const item = queue.shift();
-              if (!item) break;
-              if (item.kind === 'sub')
-                await testSubscriptionOutbound(item.tag, item.outbound, mode);
-              else await testOutbound(item.index, item.outbound, mode);
+              await testOutbound(queue.shift(), mode);
             }
           };
           await Promise.all(Array.from({ length: Math.min(8, queue.length) }, () => worker()));
         };
         // HTTP probes go out as chunked batches — one temp xray spawn per
         // chunk instead of one per outbound, with results landing per chunk.
-        const runTplHttpLane = async () => {
-          for (let at = 0; at < httpTplQueue.length; at += HTTP_BATCH_CHUNK) {
-            const chunk = httpTplQueue.slice(at, at + HTTP_BATCH_CHUNK);
+        const runHttpQueue = async (httpQueue: unknown[]) => {
+          for (let at = 0; at < httpQueue.length; at += HTTP_BATCH_CHUNK) {
+            const chunk = httpQueue.slice(at, at + HTTP_BATCH_CHUNK);
+            const keys = chunk.map(outboundTestKey);
             setOutboundTestStates((prev) => {
               const next = { ...prev };
-              for (const item of chunk)
-                next[item.index] = { testing: true, result: null, mode: probeMode };
+              for (const key of keys) next[key] = { testing: true, result: null, mode: probeMode };
               return next;
             });
-            const results = await postOutboundTestBatch(
-              chunk.map((c) => c.outbound),
-              probeMode,
-            );
+            const results = await postOutboundTestBatch(chunk, probeMode);
             setOutboundTestStates((prev) => {
               const next = { ...prev };
-              chunk.forEach((item, i) => {
-                next[item.index] = { testing: false, result: results[i] };
+              keys.forEach((key, i) => {
+                next[key] = { testing: false, result: results[i] };
               });
               return next;
             });
           }
         };
-        const runSubHttpLane = async () => {
-          for (let at = 0; at < httpSubQueue.length; at += HTTP_BATCH_CHUNK) {
-            const chunk = httpSubQueue.slice(at, at + HTTP_BATCH_CHUNK);
-            setSubscriptionTestStates((prev) => {
-              const next = { ...prev };
-              for (const item of chunk)
-                next[item.tag] = { testing: true, result: null, mode: probeMode };
-              return next;
-            });
-            const results = await postOutboundTestBatch(
-              chunk.map((c) => c.outbound),
-              probeMode,
-            );
-            setSubscriptionTestStates((prev) => {
-              const next = { ...prev };
-              chunk.forEach((item, i) => {
-                next[item.tag] = { testing: false, result: results[i] };
-              });
-              return next;
-            });
-          }
-        };
-        // HTTP batches must not overlap: the backend serialises them with a
-        // non-blocking lock and rejects a second concurrent batch ("Another
-        // outbound test is already running"). Run the template and subscription
-        // HTTP lanes one after the other; TCP probes don't take that lock, so
-        // they still run alongside.
+        // The backend rejects a second concurrent HTTP batch, so the two HTTP
+        // queues run one after the other; TCP probes take no lock and run alongside.
         const runHttpLane = async () => {
-          await runTplHttpLane();
-          await runSubHttpLane();
+          await runHttpQueue(queues.httpTemplate);
+          await runHttpQueue(queues.httpSubscribed);
         };
         await Promise.all([runTcpLane(), runHttpLane()]);
       } finally {
         setTestingAll(false);
       }
     },
-    [testingAll, testOutbound, testSubscriptionOutbound, postOutboundTestBatch],
+    [testingAll, testOutbound, postOutboundTestBatch],
   );
 
   const saveDisabled =
@@ -512,17 +606,23 @@ export function useXraySetting(): UseXraySettingResult {
       setOutboundTestUrl,
       inboundTags,
       clientReverseTags,
+      externalOutbounds,
       subscriptionOutbounds,
       subscriptionOutboundTags,
+      openvpnEnabled: config?.openvpnEnabled ?? false,
+      openvpnStatuses: !openvpnStatusActive
+        ? config?.openvpnStatuses
+        : openvpnStatusQuery.dataUpdatedAt >= configQuery.dataUpdatedAt &&
+            openvpnStatusQuery.data != null
+          ? openvpnStatusQuery.data
+          : config?.openvpnStatuses,
       outboundsTraffic,
       outboundTestStates,
-      subscriptionTestStates,
       testingAll,
       fetchAll,
       fetchOutboundsTraffic: fetchOutboundsTrafficCb,
       resetOutboundsTraffic,
       testOutbound,
-      testSubscriptionOutbound,
       testAllOutbounds,
       saveAll,
       resetToDefault,
@@ -540,17 +640,21 @@ export function useXraySetting(): UseXraySettingResult {
       setOutboundTestUrl,
       inboundTags,
       clientReverseTags,
+      externalOutbounds,
       subscriptionOutbounds,
       subscriptionOutboundTags,
+      config,
+      configQuery.dataUpdatedAt,
+      openvpnStatusActive,
+      openvpnStatusQuery.data,
+      openvpnStatusQuery.dataUpdatedAt,
       outboundsTraffic,
       outboundTestStates,
-      subscriptionTestStates,
       testingAll,
       fetchAll,
       fetchOutboundsTrafficCb,
       resetOutboundsTraffic,
       testOutbound,
-      testSubscriptionOutbound,
       testAllOutbounds,
       saveAll,
       resetToDefault,

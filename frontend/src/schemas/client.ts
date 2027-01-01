@@ -51,6 +51,8 @@ export const ClientRecordSchema = z
     inboundIds: nullableNumberArray.optional(),
     traffic: ClientTrafficSchema.nullable().optional(),
     reverse: z.object({ tag: z.string().optional() }).loose().nullable().optional(),
+    wireguardDevices: z.array(z.unknown()).nullable().optional(),
+    wgDeviceLimit: z.number().int().optional(),
     privateKey: z.string().optional(),
     publicKey: z.string().optional(),
     allowedIPs: z.string().optional(),
@@ -64,19 +66,15 @@ export const ClientRecordSchema = z
   })
   .loose();
 
-// AmneziaWG's server block, used by the clients page to render a
-// downloadable per-client .conf without a second round trip. Unlike
-// WireGuard's flattened wgPublicKey/wgMtu/wgDns below, this stays a nested
-// object — AmneziaWG has many more fields (the obfuscation parameter set) and
-// buildAmneziaWGClientConfig (pages/clients/amneziawgConfig.ts) already
-// expects this exact nested shape. Mirrors the backend's
-// InboundOption.AwgServer (internal/web/service/inbound.go).
+// Mirrors InboundOption.AwgServer in Go. Nested, unlike WireGuard's flat wg* fields,
+// because buildAmneziaWGClientConfig takes this exact shape.
 export const AwgServerOptionSchema = z
   .object({
     publicKey: z.string().optional(),
     mtu: z.number().optional(),
     primaryDns: z.string().optional(),
     secondaryDns: z.string().optional(),
+    clientAllowedIPs: z.string().optional(),
     jc: z.number().optional(),
     jmin: z.number().optional(),
     jmax: z.number().optional(),
@@ -136,18 +134,20 @@ export const InboundOptionSchema = z
     wgPublicKey: z.string().optional(),
     wgMtu: z.number().optional(),
     wgDns: z.string().optional(),
+    wgClientAllowedIPs: z.string().optional(),
     awgServer: AwgServerOptionSchema.nullable().optional(),
     tuicServer: TuicServerOptionSchema.nullable().optional(),
     mtprotoDomain: z.string().optional(),
     // Hosting node id; absent/null for this panel's own inbounds (#4997).
     nodeId: z.number().nullable().optional(),
-    // Share-host resolution inputs, mirroring the backend resolveInboundAddress so
-    // the clients page picks the same WireGuard endpoint host as the subscription:
-    // the hosting node address, the inbound listen, and its share-address strategy.
+    // Inputs of resolveInboundAddress in Go, so the panel picks the same WireGuard endpoint
+    // host as the subscription.
     nodeAddress: z.string().optional(),
     listen: z.string().optional(),
     shareAddr: z.string().optional(),
     shareAddrStrategy: z.string().optional(),
+    // A TLS inbound's serverName, the SNI its share links carry unless a host replaces it.
+    tlsServerName: z.string().optional(),
   })
   .loose();
 
@@ -204,25 +204,56 @@ export const ExternalLinkListSchema = z
   .nullable()
   .transform((v) => v ?? []);
 
-// tunnelAllowedIPs carries the real, per-inbound AllowedIPs value (keyed by
-// inbound id) for every WireGuard/AmneziaWG inbound this client is attached
-// to. ClientRecord's own allowedIPs is a single string and cannot represent
-// two different addresses when one identity holds both a WireGuard and an
-// AmneziaWG attachment at once -- this is what lets the edit form show each
-// protocol's real, distinct address instead of one ambiguous shared field.
+export const TunnelEndpointSchema = z.object({
+  dest: z.string(),
+  port: z.number().int(),
+  remark: z.string().optional(),
+  sni: z.string().optional(),
+  keepSniBlank: z.boolean().optional(),
+  alpn: z.array(z.string()).optional(),
+  allowInsecure: z.boolean().optional(),
+  finalMask: z.string().optional(),
+});
+export type TunnelEndpoint = z.infer<typeof TunnelEndpointSchema>;
+
+// The Hosts the client's own configs use per tunnel inbound: none for an inbound closed to it, no
+// entry for one that has no Hosts and is reached on its own address.
+export const TunnelEndpointsSchema = z.record(z.number().int(), z.array(TunnelEndpointSchema));
+export type TunnelEndpoints = z.infer<typeof TunnelEndpointsSchema>;
+
+// What each tunnel inbound has for the client. The record mirrors only the one saved last.
+export const TunnelPeerSchema = z.object({
+  privateKey: z.string().optional(),
+  publicKey: z.string().optional(),
+  preSharedKey: z.string().optional(),
+  keepAlive: OptionalClientKeepAliveSchema,
+  password: z.string().optional(),
+});
+export const TunnelPeersSchema = z.record(z.number().int(), TunnelPeerSchema);
+export type TunnelPeers = z.infer<typeof TunnelPeersSchema>;
+
+// tunnelAllowedIPs holds the address per tunnel inbound id: the record's allowedIPs is
+// one string and cannot hold both addresses of a client on two of them.
 export const ClientHydrateSchema = z.object({
   client: ClientRecordSchema,
   inboundIds: nullableNumberArray,
   externalLinks: ExternalLinkListSchema.optional(),
   tunnelAllowedIPs: z.record(z.number().int(), z.string()).optional(),
+  tunnelEndpoints: TunnelEndpointsSchema.nullish(),
+  tunnelPeers: TunnelPeersSchema.nullish(),
 });
 
 export const BulkAdjustResultSchema = z.object({
+  skippedCount: z.number().optional(),
   adjusted: z.number(),
   skipped: z.array(z.object({ email: z.string(), reason: z.string() })).optional(),
+  externalLinks: z
+    .object({ added: z.number().int(), skipped: z.number().int(), errors: z.number().int() })
+    .optional(),
 });
 
 export const BulkDeleteResultSchema = z.object({
+  skippedCount: z.number().optional(),
   deleted: z.number(),
   skipped: z.array(z.object({ email: z.string(), reason: z.string() })).optional(),
 });
@@ -279,13 +310,18 @@ export const OnlineByNodeSchema = z
   .transform((v) => v ?? {});
 
 export const ActiveInboundsByNodeSchema = z
-  .record(z.string(), nullableStringArray)
+  .record(z.string(), z.array(z.string()).nullable())
   .nullable()
   .transform((v) => v ?? {});
 
 export const GroupSummarySchema = z.object({
+  id: z.number(),
   name: z.string(),
   clientCount: z.number(),
+  hostGroupIds: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
   trafficUsed: z
     .number()
     .nullable()
@@ -332,7 +368,7 @@ export const ClientFormSchema = z.object({
   reverseTag: z.string(),
   totalGB: z.number().min(0),
   delayedStart: z.boolean(),
-  delayedDays: z.number().int().min(0),
+  delayedDays: z.number().min(0),
   reset: z.number().int().min(0),
   resetDay: z.number().int().min(0).max(31),
   resetWeekday: z.number().int().min(0).max(7),
@@ -424,3 +460,26 @@ export type ClientBulkAddFormValues = z.infer<typeof ClientBulkAddFormSchema>;
 export type ClientBulkAdjustFormValues = z.infer<typeof ClientBulkAdjustFormSchema>;
 export type ClientFormValues = z.infer<typeof ClientFormSchema>;
 export type GroupSummary = z.infer<typeof GroupSummarySchema>;
+
+export const WireguardDeviceSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  enable: z.boolean(),
+  privateKey: z.string(),
+  publicKey: z.string(),
+  allowedIPs: z.array(z.string()),
+  preSharedKey: z.string().optional().default(''),
+});
+
+export const WireguardDevicesSchema = z.object({
+  limit: z.number().int(),
+  inbounds: z.array(
+    z.object({
+      inboundId: z.number().int(),
+      devices: z.array(WireguardDeviceSchema),
+    }),
+  ),
+});
+
+export type WireguardDevice = z.infer<typeof WireguardDeviceSchema>;
+export type WireguardDevices = z.infer<typeof WireguardDevicesSchema>;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useState, type ReactNode } from 'react';
 import { Form } from 'antd';
 import { FormProvider, useForm, useWatch } from 'react-hook-form';
 import type { FieldValues } from 'react-hook-form';
@@ -20,13 +20,8 @@ interface OutboundSubtreeJsonFormProps {
   serialize?: (subtree: unknown) => string;
 }
 
-/*
- * Hosts the reused outbound transport forms (which bind to fixed RHF paths)
- * inside an isolated RHF form, mirroring the sub-JSON adapters: seed the form
- * from the JSON string, watch the edited subtree, and report a JSON string back
- * to the parent host form. The antd Form is layout-only (component={false}
- * avoids a nested <form> DOM node); data binding runs through the RHF provider.
- */
+/** Runs the outbound transport forms, which bind to fixed paths, in their own RHF form and
+ *  reports the edited subtree as JSON. component={false} avoids a nested <form> node. */
 export default function OutboundSubtreeJsonForm({
   value = '',
   onChange,
@@ -43,15 +38,19 @@ export default function OutboundSubtreeJsonForm({
     const hasInitial = Object.keys(initial).length > 0;
     return nestAtPath(path, hasInitial ? initial : undefined) as FieldValues;
   });
+  // What the stored value serializes to: as long as the form says the same, that value stays as it is.
+  const [stored] = useState(() =>
+    Object.keys(parseJsonObject(value)).length ? { value, serialized: serialize(initial) } : null,
+  );
   const methods = useForm<FieldValues>({ defaultValues });
-  const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
+  const reportChange = useEffectEvent((next: string) => onChange?.(next));
 
   const subtree = useWatch({ control: methods.control, name: path.join('.') });
 
   useEffect(() => {
-    const next = serialize(subtree);
-    if (next !== value) onChangeRef.current?.(next);
+    const serialized = serialize(subtree);
+    const next = serialized === stored?.serialized ? stored.value : serialized;
+    if (next !== value) reportChange(next);
     /* serialize is logically stable; re-run only when the edited subtree changes. */
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [subtree, value]);

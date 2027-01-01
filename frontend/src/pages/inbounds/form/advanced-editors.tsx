@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
 
+import { flattenXhttpExtra } from '@/schemas/protocols/stream/xhttp';
 import { JsonEditor } from '@/components/form';
 import {
   pruneEmpty,
@@ -8,6 +9,25 @@ import {
   normalizeClients,
   dropLegacyOptionalEmpties,
 } from '@/lib/xray/inbound-form-adapter';
+import { DEFAULT_SNIFFING, type Sniffing } from '@/schemas/primitives/sniffing';
+
+function normalizeAdvancedStream(stream: unknown): unknown {
+  if (!stream || typeof stream !== 'object' || !('xhttpSettings' in stream)) return stream;
+  const xhttp = stream.xhttpSettings;
+  if (!xhttp || typeof xhttp !== 'object' || Array.isArray(xhttp)) return stream;
+  const flat = flattenXhttpExtra(xhttp as Record<string, unknown>);
+  if (flat.xmux) flat.enableXmux = true;
+  return { ...stream, xhttpSettings: flat };
+}
+
+// The "All" editor shows disabled sniffing as a bare { enabled: false }. The lists it hides are
+// still the operator's, so only a list removed while it was shown counts as removed.
+function restoreHiddenSniffing(typed: object, held: Sniffing | undefined): object {
+  const bare = 'enabled' in typed && Object.keys(typed).length === 1;
+  if (!bare || !held) return typed;
+  if (!typed.enabled) return { ...held, enabled: false };
+  return held.enabled ? typed : { ...DEFAULT_SNIFFING, ...held, enabled: true };
+}
 
 /*
  * Sub-editor for one slice of the form (settings, streamSettings, sniffing).
@@ -43,12 +63,8 @@ export function AdvancedSliceEditor({
   };
 
   const watched = useWatch({ control, name: path });
-  const lastEmitRef = useRef<string>('');
-  const [text, setText] = useState(() => {
-    const initial = serialize(getValues(path));
-    lastEmitRef.current = initial;
-    return initial;
-  });
+  const [text, setText] = useState(() => serialize(getValues(path)));
+  const lastEmitRef = useRef(text);
 
   useEffect(() => {
     const formStr = serialize(watched);
@@ -71,8 +87,9 @@ export function AdvancedSliceEditor({
             wrapKey && parsed && typeof parsed === 'object' && !Array.isArray(parsed)
               ? ((parsed as Record<string, unknown>)[wrapKey] ?? {})
               : parsed;
-          setValue(path, toWrite);
-          lastEmitRef.current = JSON.stringify(wrapKey ? { [wrapKey]: toWrite } : toWrite, null, 2);
+          const value = path === 'streamSettings' ? normalizeAdvancedStream(toWrite) : toWrite;
+          setValue(path, value);
+          lastEmitRef.current = serialize(value);
         } catch {
           /* invalid JSON; keep buffer, don't push to form */
         }
@@ -176,12 +193,8 @@ export function AdvancedAllEditor({
     return JSON.stringify(out, null, 2);
   };
 
-  const lastEmitRef = useRef<string>('');
-  const [text, setText] = useState(() => {
-    const initial = serialize();
-    lastEmitRef.current = initial;
-    return initial;
-  });
+  const [text, setText] = useState(serialize);
+  const lastEmitRef = useRef(text);
 
   useEffect(() => {
     const formStr = serialize();
@@ -225,9 +238,10 @@ export function AdvancedAllEditor({
           setValue('settings', parsed.settings);
         }
         if (sniffingEnabled && parsed.sniffing && typeof parsed.sniffing === 'object') {
-          setValue('sniffing', parsed.sniffing);
+          setValue('sniffing', restoreHiddenSniffing(parsed.sniffing, getValues('sniffing')));
         }
         if (streamEnabled && parsed.streamSettings && typeof parsed.streamSettings === 'object') {
+          parsed.streamSettings = normalizeAdvancedStream(parsed.streamSettings);
           setValue('streamSettings', parsed.streamSettings);
         }
         const canonical = serialize();

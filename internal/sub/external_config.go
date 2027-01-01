@@ -1,6 +1,8 @@
 package sub
 
 import (
+	"cmp"
+	"context"
 	"encoding/base64"
 	"net/url"
 	"strings"
@@ -8,10 +10,10 @@ import (
 
 	"github.com/goccy/go-json"
 
-	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/link"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 )
 
 // externalLinkEntry is one client × external-link row resolved for a request.
@@ -29,8 +31,9 @@ type externalLinkEntry struct {
 // expandedLink is a single share link contributed by an entry, with the display
 // name to use (empty → keep the link's own remark / fall back to the email).
 type expandedLink struct {
-	Link string
-	Name string
+	Link        string
+	Name        string
+	Description string
 }
 
 // getClientExternalLinksBySubId returns active rows with owner state attached.
@@ -39,9 +42,12 @@ func (s *SubService) getClientExternalLinksBySubId(subId string) ([]externalLink
 	if strings.TrimSpace(subId) == "" {
 		return nil, nil
 	}
-	db := database.GetDB()
+	db := s.db()
 	var recs []model.ClientRecord
 	if err := db.Where("sub_id = ?", subId).Find(&recs).Error; err != nil {
+		if ctxErr := s.contextErr(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	if len(recs) == 0 {
@@ -61,6 +67,9 @@ func (s *SubService) getClientExternalLinksBySubId(subId string) ([]externalLink
 		Where("(expiry_time IS NULL OR expiry_time <= 0 OR expiry_time > ?)", now).
 		Order("client_id ASC, sort_index ASC, id ASC").
 		Find(&rows).Error; err != nil {
+		if ctxErr := s.contextErr(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	if len(rows) == 0 {
@@ -70,6 +79,9 @@ func (s *SubService) getClientExternalLinksBySubId(subId string) ([]externalLink
 	out := make([]externalLinkEntry, 0, len(rows))
 	for _, r := range rows {
 		rec := byId[r.ClientId]
+		s.fetchObservation.add(service.SubscriptionFetchIdentity{
+			ClientID: rec.Id, Email: rec.Email, SubID: rec.SubID, Revision: rec.SnapshotRevision,
+		})
 		out = append(out, externalLinkEntry{
 			Kind:       r.Kind,
 			Value:      r.Value,
@@ -86,22 +98,60 @@ func (s *SubService) getClientExternalLinksBySubId(subId string) ([]externalLink
 // expandEntry turns one entry into the concrete share links it contributes.
 // Names are never blank, so Clash/JSON do not fall back to the client email.
 func expandEntry(e externalLinkEntry) []expandedLink {
+	return expandEntryContext(context.Background(), e)
+}
+
+func expandEntryContext(ctx context.Context, e externalLinkEntry) []expandedLink {
 	if e.Kind == model.ExternalLinkKindSubscription {
-		res := fetchSubscriptionLinks(e.Value)
-		if res.fetched {
-			recordExternalSubscriptionFetch(e.Value, res.err)
-		}
+		res := fetchSubscriptionLinksContext(ctx, e.Value)
 		out := make([]expandedLink, 0, len(res.links))
 		for _, l := range res.links {
-			out = append(out, expandedLink{Link: l, Name: prefixedLinkName(linkDisplayName(l), e.NamePrefix, e.Email)})
+			out = append(out, newExpandedLink(l, "", e.NamePrefix, e.Email))
 		}
 		return out
 	}
-	name := strings.TrimSpace(e.Remark)
-	if name == "" {
-		name = linkDisplayName(e.Value)
+	return []expandedLink{newExpandedLink(e.Value, e.Remark, "", e.Email)}
+}
+
+// newExpandedLink splits the description off before prefixing, so a label that is only
+// a description still gets a name.
+func newExpandedLink(rawLink, remark, prefix, email string) expandedLink {
+	name, description := splitServerDescription(cmp.Or(strings.TrimSpace(remark), linkDisplayName(rawLink)))
+	if name == "" && description != "" {
+		ownName, _ := splitServerDescription(linkDisplayName(rawLink))
+		name = cmp.Or(ownName, email)
 	}
-	return []expandedLink{{Link: e.Value, Name: name}}
+	return expandedLink{
+		Link:        rawLink,
+		Name:        prefixedLinkName(name, prefix, email),
+		Description: cmp.Or(description, vmessServerDescription(rawLink)),
+	}
+}
+
+// decodeVmessLink returns the JSON object a vmess:// link carries, or nil.
+func decodeVmessLink(rawLink string) map[string]any {
+	b64, ok := strings.CutPrefix(strings.TrimSpace(rawLink), "vmess://")
+	if !ok {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(padBase64Sub(b64))
+	if err != nil {
+		raw, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(b64, "="))
+	}
+	if err != nil {
+		return nil
+	}
+	var j map[string]any
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return nil
+	}
+	return j
+}
+
+// vmessServerDescription reads the key Happ documents for VMess, which has no fragment.
+func vmessServerDescription(rawLink string) string {
+	description, _ := decodeVmessLink(rawLink)["serverDescription"].(string)
+	return description
 }
 
 // linkDisplayName extracts the human-readable name already carried by a share
@@ -111,23 +161,9 @@ func linkDisplayName(rawLink string) string {
 	if rawLink == "" {
 		return ""
 	}
-	if after, ok := strings.CutPrefix(rawLink, "vmess://"); ok {
-		b64 := after
-		raw, err := base64.StdEncoding.DecodeString(padBase64Sub(b64))
-		if err != nil {
-			raw, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(b64, "="))
-		}
-		if err != nil {
-			return ""
-		}
-		var j map[string]any
-		if err := json.Unmarshal(raw, &j); err != nil {
-			return ""
-		}
-		if ps, ok := j["ps"].(string); ok {
-			return strings.TrimSpace(ps)
-		}
-		return ""
+	if strings.HasPrefix(rawLink, "vmess://") {
+		ps, _ := decodeVmessLink(rawLink)["ps"].(string)
+		return strings.TrimSpace(ps)
 	}
 	if i := strings.IndexByte(rawLink, '#'); i >= 0 && i+1 < len(rawLink) {
 		frag := rawLink[i+1:]
@@ -152,9 +188,8 @@ func prefixedLinkName(displayName, prefix, fallback string) string {
 	return prefix + name
 }
 
-// applyRemarkToLink rewrites a share link's display name to remark (when set),
-// leaving everything else byte-for-byte. vmess carries its remark in the base64
-// JSON `ps`; every other scheme carries it in the URL #fragment.
+// applyRemarkToLink rewrites only the display name and description of a link: vmess keeps
+// them in the JSON `ps` and `serverDescription`, every other scheme in the URL #fragment.
 func applyRemarkToLink(rawLink, remark string) string {
 	rawLink = strings.TrimSpace(rawLink)
 	if remark == "" {
@@ -170,19 +205,15 @@ func applyRemarkToLink(rawLink, remark string) string {
 }
 
 func applyVmessRemark(rawLink, remark string) string {
-	b64 := strings.TrimPrefix(rawLink, "vmess://")
-	raw, err := base64.StdEncoding.DecodeString(padBase64Sub(b64))
-	if err != nil {
-		raw, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(b64, "="))
-	}
-	if err != nil {
+	j := decodeVmessLink(rawLink)
+	if j == nil {
 		return rawLink
 	}
-	var j map[string]any
-	if err := json.Unmarshal(raw, &j); err != nil {
-		return rawLink
+	name, description := splitServerDescription(remark)
+	j["ps"] = name
+	if description != "" {
+		j["serverDescription"] = description
 	}
-	j["ps"] = remark
 	nb, err := json.Marshal(j)
 	if err != nil {
 		return rawLink

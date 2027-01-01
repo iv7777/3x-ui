@@ -6,9 +6,12 @@ import { useFieldArray, useFormContext, useWatch } from 'react-hook-form';
 
 import { selectTagRender } from '@/components/form';
 import { FormField } from '@/components/form/rhf';
+import { isFragmentPackets } from '@/lib/xray/fragment-packets';
 import { LOG_LEVELS } from '@/pages/xray/basics/constants';
 import { activateOnKey } from '@/utils/a11y';
 import { OutboundDomainStrategies } from '@/schemas/primitives';
+
+import ResponseFields from './response-fields';
 
 interface FragmentValue {
   packets?: string;
@@ -38,6 +41,7 @@ export default function FreedomFields() {
   } = useFieldArray({ control, name: 'settings.finalRules' });
   const finalRulesValues = (useWatch({ control, name: 'settings.finalRules' }) ?? []) as {
     action?: string;
+    replyType?: string;
   }[];
 
   return (
@@ -97,12 +101,8 @@ export default function FreedomFields() {
             label={t('pages.settings.subFormats.packets')}
             name={['settings', 'fragment', 'packets']}
             rules={{
-              validate: (value) => {
-                const str = String(value ?? '').trim();
-                /* xray accepts "tlshello" or any packet-number range (#5075) */
-                if (str === '' || str === 'tlshello' || /^\d+-\d+$/.test(str)) return true;
-                return 'Use "tlshello" or a packet range like 1-3';
-              },
+              validate: (value) =>
+                isFragmentPackets(value) || 'pages.xray.outboundForm.fragmentPacketsInvalid',
             }}
           >
             <AutoComplete
@@ -228,6 +228,8 @@ export default function FreedomFields() {
               ip: [],
               delay: '',
               logLevel: '',
+              replyType: '',
+              customResponseData: '',
             })
           }
         />
@@ -294,7 +296,7 @@ export default function FreedomFields() {
                 label={t('pages.xray.outboundForm.blockDelay')}
                 name={['settings', 'finalRules', index, 'delay']}
               >
-                <Input placeholder="optional: 5000-10000" />
+                <Input placeholder="30-90" />
               </FormField>
               <FormField
                 label={t('pages.xray.logLevel')}
@@ -306,6 +308,11 @@ export default function FreedomFields() {
                   options={LOG_LEVELS.map((v) => ({ value: v, label: v }))}
                 />
               </FormField>
+              <ResponseFields
+                typeName={['settings', 'finalRules', index, 'replyType']}
+                dataName={['settings', 'finalRules', index, 'customResponseData']}
+                type={finalRulesValues[index]?.replyType}
+              />
             </>
           )}
         </div>

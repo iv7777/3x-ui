@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
@@ -153,24 +154,73 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
-// The probe starts a real core, and 26.12.22 (#7505) refuses the whole batch over one nested outbound.
-func TestBuildBatchTestConfigFlattensNestedOutbounds(t *testing.T) {
-	nested := func(host string) map[string]any {
-		return map[string]any{"servers": []any{map[string]any{"address": host, "port": 1080}}}
+// The core opens a VLESS reverse tunnel at start, so a test of any outbound registered the
+// temporary instance as a second bridge at the portal and took part of its users.
+func TestBuildBatchTestConfigOpensNoReverseTunnel(t *testing.T) {
+	reverse := func(tag, protocol, key string) map[string]any {
+		return map[string]any{"tag": tag, "protocol": protocol, "settings": map[string]any{
+			"address": "portal.example.com", key: map[string]any{"tag": "from-portal"},
+		}}
 	}
-	items := []*httpBatchItem{{tag: "tested", outbound: map[string]any{"tag": "tested", "protocol": "socks", "settings": nested("a")}}}
-	context := []any{map[string]any{"tag": "hop", "protocol": "http", "settings": nested("b")}}
+	items := []*httpBatchItem{
+		{tag: "other", outbound: map[string]any{"tag": "other", "protocol": "socks"}},
+		{tag: "tested-bridge", outbound: reverse("tested-bridge", "vless", "reverse")},
+	}
+	cfg := buildBatchTestConfig(items, []any{
+		reverse("bridge", "vless", "reverse"),
+		reverse("bridge-core-spelling", "VLESS", "Reverse"),
+	}, []int{61021, 61022})
 
 	var outbounds []struct {
+		Tag      string         `json:"tag"`
 		Settings map[string]any `json:"settings"`
 	}
-	if err := json.Unmarshal(buildBatchTestConfig(items, context, []int{61001}).OutboundConfigs, &outbounds); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(cfg.OutboundConfigs, &outbounds); err != nil {
+		t.Fatalf("unmarshal outbounds: %v", err)
 	}
-	for i, host := range []string{"b", "a"} {
-		want := map[string]any{"address": host, "port": 1080.0}
-		if !reflect.DeepEqual(outbounds[i].Settings, want) {
-			t.Errorf("outbound %d settings = %v, want %v", i, outbounds[i].Settings, want)
+	want := map[string]map[string]any{
+		"bridge":               {"address": "portal.example.com"},
+		"bridge-core-spelling": {"address": "portal.example.com"},
+		"other":                nil,
+		"tested-bridge":        {"address": "portal.example.com"},
+	}
+	got := map[string]map[string]any{}
+	for _, ob := range outbounds {
+		got[ob.Tag] = ob.Settings
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("temporary instance outbounds = %v, want %v", got, want)
+	}
+}
+
+// The running config puts a socket mask last, or the core refuses every dial. A test that does not
+// calls a working outbound dead.
+func TestBuildBatchTestConfigPutsSocketMasksLast(t *testing.T) {
+	outbound := func(tag string) map[string]any {
+		return map[string]any{"tag": tag, "protocol": "vless", "streamSettings": map[string]any{
+			"network": "kcp", "finalmask": map[string]any{"udp": []any{
+				map[string]any{"type": "xicmp"}, map[string]any{"type": "mkcp-legacy"},
+			}},
+		}}
+	}
+	items := []*httpBatchItem{{tag: "template"}, {tag: "subscription", outbound: outbound("subscription")}}
+	cfg := buildBatchTestConfig(items, []any{outbound("template")}, []int{61021, 61022})
+	var built []struct {
+		Tag            string `json:"tag"`
+		StreamSettings struct {
+			Finalmask struct {
+				UDP []struct {
+					Type string `json:"type"`
+				} `json:"udp"`
+			} `json:"finalmask"`
+		} `json:"streamSettings"`
+	}
+	if err := json.Unmarshal(cfg.OutboundConfigs, &built); err != nil || len(built) != 2 {
+		t.Fatalf("outbounds = %s, err %v, want both", cfg.OutboundConfigs, err)
+	}
+	for _, ob := range built {
+		if masks := ob.StreamSettings.Finalmask.UDP; len(masks) != 2 || masks[1].Type != "xicmp" {
+			t.Errorf("%s: udp masks = %v, want xicmp last", ob.Tag, masks)
 		}
 	}
 }
@@ -277,7 +327,7 @@ func TestTestOutboundsPrevalidationAndOrdering(t *testing.T) {
 		map[string]any{"tag": "a", "protocol": "socks"},       // valid
 		map[string]any{"tag": "a", "protocol": "vless"},       // duplicate
 	})
-	results, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http")
+	results, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -319,7 +369,7 @@ func TestTestOutboundsFallbackOnStartFailure(t *testing.T) {
 		map[string]any{"tag": "a", "protocol": "socks"},
 		map[string]any{"tag": "b", "protocol": "vless"},
 	})
-	results, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http")
+	results, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -345,7 +395,7 @@ func TestTestOutboundsNoFallbackWhenBinaryMissing(t *testing.T) {
 		map[string]any{"tag": "a", "protocol": "socks"},
 		map[string]any{"tag": "b", "protocol": "vless"},
 	})
-	results, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http")
+	results, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -369,7 +419,7 @@ func TestTestOutboundsSemaphoreBusy(t *testing.T) {
 	defer httpTestSemaphore.Unlock()
 
 	batch := mustJSON(t, []any{map[string]any{"tag": "a", "protocol": "socks"}})
-	results, err := (&OutboundService{}).TestOutbounds(batch, "", "", "http")
+	results, err := (&OutboundService{}).TestOutbounds(batch, "", "", "http", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -380,7 +430,7 @@ func TestTestOutboundsSemaphoreBusy(t *testing.T) {
 
 func TestTestOutboundsInputValidation(t *testing.T) {
 	s := &OutboundService{}
-	if _, err := s.TestOutbounds("not json", "", "", "tcp"); err == nil {
+	if _, err := s.TestOutbounds("not json", "", "", "tcp", nil); err == nil {
 		t.Error("expected error for invalid JSON")
 	}
 
@@ -388,11 +438,11 @@ func TestTestOutboundsInputValidation(t *testing.T) {
 	for i := range big {
 		big[i] = map[string]any{"tag": fmt.Sprintf("t%d", i), "protocol": "socks"}
 	}
-	if _, err := s.TestOutbounds(mustJSON(t, big), "", "", "tcp"); err == nil {
+	if _, err := s.TestOutbounds(mustJSON(t, big), "", "", "tcp", nil); err == nil {
 		t.Error("expected error for oversized batch")
 	}
 
-	results, err := s.TestOutbounds("[]", "", "", "tcp")
+	results, err := s.TestOutbounds("[]", "", "", "tcp", nil)
 	if err != nil || len(results) != 0 {
 		t.Errorf("empty batch: results=%v err=%v", results, err)
 	}
@@ -418,9 +468,9 @@ func TestTestOutboundsTCPLane(t *testing.T) {
 	batch := mustJSON(t, []any{map[string]any{
 		"tag":      "t1",
 		"protocol": "socks",
-		"settings": map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": port}}},
+		"settings": map[string]any{"address": "127.0.0.1", "port": port},
 	}})
-	results, err := (&OutboundService{}).TestOutbounds(batch, "", "", "tcp")
+	results, err := (&OutboundService{}).TestOutbounds(batch, "", "", "tcp", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -456,7 +506,7 @@ func TestTestOutboundsHTTPBatchThroughStubSocks(t *testing.T) {
 		map[string]any{"tag": "a", "protocol": "vless"},
 		map[string]any{"tag": "b", "protocol": "trojan"},
 	})
-	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "http")
+	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "http", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -520,7 +570,7 @@ func TestTestOutboundsRealDelayBatchThroughStubSocks(t *testing.T) {
 		map[string]any{"tag": "a", "protocol": "vless"},
 		map[string]any{"tag": "wg", "protocol": "wireguard"},
 	})
-	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "real")
+	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "real", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -567,7 +617,7 @@ func TestTestOutboundsTCPModeForcesUDPToHTTPProbe(t *testing.T) {
 	})
 
 	batch := mustJSON(t, []any{map[string]any{"tag": "wg", "protocol": "wireguard"}})
-	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "tcp")
+	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "tcp", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -594,7 +644,7 @@ func TestTestOutboundsTCPModeForcesAmneziaWGToHTTPProbe(t *testing.T) {
 	})
 
 	batch := mustJSON(t, []any{map[string]any{"tag": "awg", "protocol": "amneziawg"}})
-	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "tcp")
+	results, err := (&OutboundService{}).TestOutbounds(batch, srv.URL, "", "tcp", nil)
 	if err != nil {
 		t.Fatalf("TestOutbounds: %v", err)
 	}
@@ -643,5 +693,53 @@ func TestProbeThroughSocksTransportFailure(t *testing.T) {
 	probeThroughSocks(l.Addr().(*net.TCPAddr).Port, "http://127.0.0.1:9/", 2*time.Second, false, &result)
 	if result.Success || result.Error == "" {
 		t.Errorf("expected transport failure, got %+v", result)
+	}
+}
+
+// The probe instance had no dns section, so an outbound whose address only the panel's
+// resolvers know failed the test while it worked through the running core (#7131).
+func TestTestOutbounds_ProbeInstanceResolvesWithThePanelDNS(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		panelDNS string
+		want     map[string]any
+	}{
+		{
+			name:     "resolution settings ride along, routing tag and script do not",
+			panelDNS: `{"servers":["https+local://198.51.100.10/dns-query"],"hosts":{"node1.example.internal":"198.51.100.20"},"useSystemHosts":true,"tag":"dns_inbound","script":"return nil"}`,
+			want: map[string]any{
+				"servers":        []any{"https+local://198.51.100.10/dns-query"},
+				"hosts":          map[string]any{"node1.example.internal": "198.51.100.20"},
+				"useSystemHosts": true,
+			},
+		},
+		{name: "no panel dns leaves the instance on the OS resolver", panelDNS: ""},
+		{name: "a section with nothing but its tag is dropped", panelDNS: `{"tag":"dns_inbound"}`},
+		{name: "an unreadable section is dropped", panelDNS: `not json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probeConfig *xray.Config
+			withStubProcess(t, func(cfg *xray.Config, configPath string) batchProcess {
+				probeConfig = cfg
+				return &stubProcess{cfg: cfg, startErr: errors.New("stop before dialing")}
+			})
+
+			batch := mustJSON(t, []any{map[string]any{"tag": "a", "protocol": "vless"}})
+			if _, err := (&OutboundService{}).TestOutbounds(batch, "http://example.invalid/gen", "", "http", json_util.RawMessage(tc.panelDNS)); err != nil {
+				t.Fatalf("TestOutbounds: %v", err)
+			}
+			if probeConfig == nil {
+				t.Fatal("no probe instance was built")
+			}
+			var got map[string]any
+			if len(probeConfig.DNSConfig) > 0 {
+				if err := json.Unmarshal(probeConfig.DNSConfig, &got); err != nil {
+					t.Fatalf("probe dns is not JSON: %v", err)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("probe dns = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

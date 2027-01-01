@@ -1,13 +1,5 @@
-// Package service implements the panel's business-logic layer.
-//
-// ClientService owns the lifecycle of VPN clients: creation, update, deletion,
-// attach/detach to inbounds, bulk operations, group membership, traffic resets,
-// and the paginated clients listing. Its surface is split across client_*.go
-// files by responsibility (see each file's contents); they all belong to the
-// same package, so the split is purely organizational. ClientService and
-// InboundService are mutually dependent — most ClientService methods take an
-// *InboundService and InboundService embeds a ClientService — which is why the
-// client code lives in package service rather than a sub-package.
+// Package service implements the panel's business-logic layer. ClientService lives here, split over
+// client_*.go, because it and InboundService depend on each other.
 package service
 
 import (
@@ -24,52 +16,58 @@ type ClientWithAttachments struct {
 	Traffic    *xray.ClientTraffic `json:"traffic,omitempty"`
 }
 
-// MarshalJSON is required because model.ClientRecord defines its own
-// MarshalJSON. Go promotes the embedded method to the outer struct, so without
-// this the encoder would call ClientRecord.MarshalJSON for the whole value and
-// silently drop InboundIds and Traffic from the API response.
+// MarshalJSON avoids promoting model.ClientRecord.MarshalJSON, which would
+// drop InboundIds and Traffic, while encoding everything in a single pass.
 func (c ClientWithAttachments) MarshalJSON() ([]byte, error) {
-	rec, err := json.Marshal(c.ClientRecord)
-	if err != nil {
-		return nil, err
-	}
-	extras := struct {
+	type recordAlias model.ClientRecord
+	return json.Marshal(struct {
+		recordAlias
+		Reverse    json.RawMessage     `json:"reverse"`
 		InboundIds []int               `json:"inboundIds"`
 		Traffic    *xray.ClientTraffic `json:"traffic,omitempty"`
-	}{InboundIds: c.InboundIds, Traffic: c.Traffic}
-	extra, err := json.Marshal(extras)
-	if err != nil {
-		return nil, err
-	}
-	if len(rec) < 2 || rec[len(rec)-1] != '}' || len(extra) <= 2 {
-		return rec, nil
-	}
-	const maxMarshalSize = 256 << 20
-	if len(rec) > maxMarshalSize || len(extra) > maxMarshalSize {
-		return rec, nil
-	}
-	out := make([]byte, 0, len(rec)+len(extra))
-	out = append(out, rec[:len(rec)-1]...)
-	if len(rec) > 2 {
-		out = append(out, ',')
-	}
-	out = append(out, extra[1:]...)
-	return out, nil
+	}{
+		recordAlias: recordAlias(c.ClientRecord),
+		Reverse:     c.ReverseJSON(),
+		InboundIds:  c.InboundIds,
+		Traffic:     c.Traffic,
+	})
 }
 
-type ClientService struct{}
+type ClientService struct {
+	nodeApplies *clientNodeApplyReport
+	// FromNodeSync marks a master push: the names were judged where the operator
+	// acted, and a node that refuses a stored one only falls out of sync.
+	FromNodeSync bool
+	// MasterGuid identifies the pushing master panel when FromNodeSync is true.
+	MasterGuid string
+	// SwitchesKnown stamps the switches by this panel's own admin that a push knows of. Nil is one that does not
+	// say, from an older build, which may undo them.
+	SwitchesKnown map[string]int64
+	// retainedEmails are clients a push kept for another owner; syncing them claims nothing.
+	retainedEmails map[string]struct{}
+	// pushedOver are the entries a master's push replaces: what one had and the new one lacks was cleared.
+	pushedOver []model.Client
+	// WriteOrigin specifies who initiated a client mutation for provenance transitions.
+	WriteOrigin ClientWriteOrigin
+}
 
-// ErrClientNotInInbound is returned (wrapped) when a client cannot be located
-// in an inbound's settings during deletion. Deletion treats it as non-fatal so
-// the operation stays idempotent and tolerant of pre-existing data drift
-// between the clients table and the inbound's settings JSON.
+// ErrClientNotInInbound means an inbound's settings do not hold the client. Deletion treats it as
+// non-fatal, so it tolerates drift from the clients table.
 var ErrClientNotInInbound = errors.New("client not found in inbound")
 
+// ClientCreatePayload is one client to create. Traffic and ExternalLinks are part of
+// the export format, and only an import restores them.
 type ClientCreatePayload struct {
-	Client     model.Client           `json:"client"`
-	InboundIds []int                  `json:"inboundIds"`
-	LimitHwid  int                    `json:"-"`
-	Traffic    *ClientPortableTraffic `json:"traffic,omitempty"`
+	Client        model.Client           `json:"client"`
+	InboundIds    []int                  `json:"inboundIds"`
+	LimitHwid     int                    `json:"-"`
+	Traffic       *ClientPortableTraffic `json:"traffic,omitempty"`
+	ExternalLinks []ExternalLinkInput    `json:"externalLinks,omitempty"`
+	SubIDPrefix   string                 `json:"subIdPrefix,omitempty"`
+	// PerInbound is read by an import only; an add gives every inbound the values of client.
+	PerInbound map[int]PortableInboundValues `json:"perInbound,omitempty"`
+	// sent names the client fields of the JSON body; nil means the caller set every field on purpose.
+	sent *payloadKeys
 }
 
 const sqlInChunk = 400
@@ -79,11 +77,32 @@ type clientPayloadWithHwid struct {
 	LimitHwid int `json:"limitHwid"`
 }
 
+// UnmarshalJSON ignores a numeric id: a client's own id is a UUID string, while the
+// client lists give the row number under that name, and callers send edited rows back.
+func (p *clientPayloadWithHwid) UnmarshalJSON(data []byte) error {
+	type fields clientPayloadWithHwid
+	raw := struct {
+		*fields
+		ID json.RawMessage `json:"id"`
+	}{fields: (*fields)(p)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var rowNumber float64
+	if len(raw.ID) == 0 || json.Unmarshal(raw.ID, &rowNumber) == nil {
+		return nil
+	}
+	return json.Unmarshal(raw.ID, &p.ID)
+}
+
 func (p *ClientCreatePayload) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Client     json.RawMessage        `json:"client"`
-		InboundIds []int                  `json:"inboundIds"`
-		Traffic    *ClientPortableTraffic `json:"traffic"`
+		Client        json.RawMessage               `json:"client"`
+		InboundIds    []int                         `json:"inboundIds"`
+		Traffic       *ClientPortableTraffic        `json:"traffic"`
+		ExternalLinks []ExternalLinkInput           `json:"externalLinks"`
+		SubIDPrefix   string                        `json:"subIdPrefix"`
+		PerInbound    map[int]PortableInboundValues `json:"perInbound"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -98,24 +117,32 @@ func (p *ClientCreatePayload) UnmarshalJSON(data []byte) error {
 	p.InboundIds = raw.InboundIds
 	p.LimitHwid = withHwid.LimitHwid
 	p.Traffic = raw.Traffic
+	p.ExternalLinks = raw.ExternalLinks
+	p.SubIDPrefix = raw.SubIDPrefix
+	p.PerInbound = raw.PerInbound
 	// Omit enable → true (legacy API); explicit false is preserved (#6478).
-	var keys map[string]json.RawMessage
-	if len(raw.Client) > 0 && json.Unmarshal(raw.Client, &keys) == nil {
-		if _, ok := keys["enable"]; !ok {
-			p.Client.Enable = true
-		}
+	sent := clientPayloadKeys(raw.Client)
+	p.sent = &sent
+	if len(raw.Client) > 0 && !sent.has("enable") {
+		p.Client.Enable = true
 	}
 	return nil
 }
 
 func (p ClientCreatePayload) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Client     clientPayloadWithHwid  `json:"client"`
-		InboundIds []int                  `json:"inboundIds"`
-		Traffic    *ClientPortableTraffic `json:"traffic,omitempty"`
+		Client        clientPayloadWithHwid         `json:"client"`
+		InboundIds    []int                         `json:"inboundIds"`
+		Traffic       *ClientPortableTraffic        `json:"traffic,omitempty"`
+		ExternalLinks []ExternalLinkInput           `json:"externalLinks,omitempty"`
+		SubIDPrefix   string                        `json:"subIdPrefix,omitempty"`
+		PerInbound    map[int]PortableInboundValues `json:"perInbound,omitempty"`
 	}{
-		Client:     clientPayloadWithHwid{Client: p.Client, LimitHwid: p.LimitHwid},
-		InboundIds: p.InboundIds,
-		Traffic:    p.Traffic,
+		Client:        clientPayloadWithHwid{Client: p.Client, LimitHwid: p.LimitHwid},
+		InboundIds:    p.InboundIds,
+		Traffic:       p.Traffic,
+		ExternalLinks: p.ExternalLinks,
+		SubIDPrefix:   p.SubIDPrefix,
+		PerInbound:    p.PerInbound,
 	})
 }

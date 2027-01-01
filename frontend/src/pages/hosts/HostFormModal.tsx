@@ -1,18 +1,21 @@
-import { useMemo, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Alert,
+  Button,
   Form,
   Input,
   InputNumber,
   Modal,
   Select,
+  Space,
   Switch,
   Tabs,
   Typography,
   message,
 } from 'antd';
 import {
+  CloudDownloadOutlined,
   ProfileOutlined,
   SafetyCertificateOutlined,
   ControlOutlined,
@@ -22,8 +25,10 @@ import {
   DeploymentUnitOutlined,
   RocketOutlined,
 } from '@ant-design/icons';
-import { Controller, FormProvider, useForm, useWatch } from 'react-hook-form';
+import { Controller, FormProvider, useForm, useWatch, type FieldErrors } from 'react-hook-form';
+import { useQueryClient } from '@tanstack/react-query';
 
+import { defaultSettingsQuery, publicHostOf } from '@/api/queries/defaultSettings';
 import type { HostRecord } from '@/api/queries/useHostsQuery';
 import { BulkAddHostSchema, type BulkAddHostValues } from '@/schemas/api/host';
 import type { InboundOption } from '@/schemas/client';
@@ -33,7 +38,12 @@ import DynamicEchHelper from '@/components/form/DynamicEchHelper';
 import { FormField, rhfZodValidate } from '@/components/form/rhf';
 import { useNodesQuery } from '@/api/queries/useNodesQuery';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { mergeCertPins, useRemoteCertPin } from '@/hooks/useRemoteCertPin';
 import { catTabLabel } from '@/pages/settings/catTabLabel';
+import { splitHostEntry, withHostPort } from '@/lib/hosts/host-port';
+import { resolveShareHost } from '@/lib/xray/inbound-link';
+import { supportsTcpTlsCertProbe } from '@/lib/xray/protocol-capabilities';
+import HostAddressSelect from './HostAddressSelect';
 import { HostFinalMaskForm, HostMuxForm, HostSockoptForm } from './json-forms';
 
 type FormShape = Omit<BulkAddHostValues, 'isDisabled'> & {
@@ -52,6 +62,12 @@ interface HostFormModalProps {
 
 const asString = (v: unknown): string => (typeof v === 'string' ? v : '');
 
+// A blank entry inherits the inbound's address. Alone it is what an empty field means.
+function namedAddresses(hosts: string[]): string[] {
+  const entries = [...new Set(hosts.map((h) => h.trim()))];
+  return entries.some(Boolean) ? entries : [];
+}
+
 function defaultsFor(host: HostRecord | null): FormShape {
   const initialSnis =
     host?.snis && host.snis.length > 0
@@ -62,7 +78,7 @@ function defaultsFor(host: HostRecord | null): FormShape {
 
   return {
     inboundIds: host?.inboundIds ?? [],
-    hosts: (host?.hosts || []).filter((h) => h && h.trim() !== ''),
+    hosts: namedAddresses(host?.hosts ?? []),
     sortOrder: host?.sortOrder ?? 0,
     remark: host?.remark ?? '',
     serverDescription: host?.serverDescription ?? '',
@@ -94,12 +110,123 @@ function defaultsFor(host: HostRecord | null): FormShape {
     nodeGuids: host?.nodeGuids ?? [],
     mihomoIpVersion: host?.mihomoIpVersion as BulkAddHostValues['mihomoIpVersion'],
     mihomoX25519: host?.mihomoX25519 ?? false,
-    shuffleHost: host?.shuffleHost ?? false,
     randomCount: host?.randomCount ?? 1,
   };
 }
 
-export default function HostFormModal({
+type HostCertPinPlan =
+  | { fetchable: false }
+  | {
+      fetchable: true;
+      inbound: InboundOption;
+      address: string;
+      needsDefaultSettings: boolean;
+      port: number;
+      hostSni: string;
+      overrideSniFromAddress: boolean;
+      keepSniBlank: boolean;
+    };
+
+function resolveHostCertPinPlan(
+  values: Partial<FormShape>,
+  inboundOptions: InboundOption[],
+): HostCertPinPlan {
+  const inboundIds = (values.inboundIds ?? []).filter((id): id is number => typeof id === 'number');
+  if (inboundIds.length !== 1) return { fetchable: false };
+  const inbound = inboundOptions.find((ib) => ib.id === inboundIds[0]);
+  if (!inbound) return { fetchable: false };
+
+  const effectiveSecurity = values.security === 'same' ? (inbound.security ?? '') : values.security;
+  if (effectiveSecurity !== 'tls') return { fetchable: false };
+
+  const alpn = (values.alpn ?? []).filter((v) => typeof v === 'string' && v.trim() !== '');
+  if (!supportsTcpTlsCertProbe(inbound.protocol, inbound.network, alpn))
+    return { fetchable: false };
+
+  const entries = namedAddresses(values.hosts ?? []);
+  if (entries.length > 1 || entries.some((h) => h.includes('/'))) return { fetchable: false };
+
+  const cleanedSnis = (values.snis ?? []).map((s) => s.trim()).filter(Boolean);
+  if (cleanedSnis.length > 1) return { fetchable: false };
+
+  let address = '';
+  let entryPort = 0;
+  let needsDefaultSettings = false;
+  if (entries.length === 1) {
+    const parsed = splitHostEntry(entries[0]);
+    address = parsed.address.trim();
+    entryPort = parsed.port;
+    if (!address) return { fetchable: false };
+  } else {
+    address = resolveShareHost(inbound, inbound.nodeAddress ?? '', '');
+    needsDefaultSettings = !address;
+  }
+
+  const hostPort = Number(values.port) || 0;
+  const inboundPort = Number(inbound.port) || 0;
+  const port = entryPort !== 0 ? entryPort : hostPort !== 0 ? hostPort : inboundPort;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { fetchable: false };
+
+  return {
+    fetchable: true,
+    inbound,
+    address,
+    needsDefaultSettings,
+    port,
+    hostSni: cleanedSnis[0] ?? '',
+    overrideSniFromAddress: Boolean(values.overrideSniFromAddress),
+    keepSniBlank: Boolean(values.keepSniBlank),
+  };
+}
+
+function resolveHostEffectiveSni(
+  plan: Extract<HostCertPinPlan, { fetchable: true }>,
+  resolvedAddress: string,
+): string {
+  if (plan.keepSniBlank) return '';
+  const hostSni = plan.overrideSniFromAddress ? resolvedAddress : plan.hostSni;
+  return hostSni || plan.inbound.tlsServerName || '';
+}
+
+function hostCertPinScopeKey(values: Partial<FormShape>, inboundOptions: InboundOption[]): string {
+  const inboundIds = (values.inboundIds ?? []).filter((id): id is number => typeof id === 'number');
+  const inbound =
+    inboundIds.length === 1 ? inboundOptions.find((ib) => ib.id === inboundIds[0]) : undefined;
+  return JSON.stringify([
+    inboundIds,
+    (values.hosts ?? []).map((h) => h.trim()),
+    Number(values.port) || 0,
+    values.security ?? 'same',
+    (values.snis ?? []).map((s) => s.trim()),
+    Boolean(values.overrideSniFromAddress),
+    Boolean(values.keepSniBlank),
+    values.alpn ?? [],
+    inbound
+      ? [
+          inbound.protocol ?? '',
+          inbound.network ?? '',
+          inbound.security ?? '',
+          inbound.port ?? 0,
+          inbound.nodeAddress ?? '',
+          inbound.listen ?? '',
+          inbound.shareAddr ?? '',
+          inbound.shareAddrStrategy ?? '',
+          inbound.tlsServerName ?? '',
+        ]
+      : null,
+  ]);
+}
+
+export default function HostFormModal(props: HostFormModalProps) {
+  const key = props.open ? (props.mode === 'add' ? 'add' : `edit:${props.host?.groupId}`) : null;
+  const [session, setSession] = useState({ key, generation: 0 });
+  if (key !== session.key) {
+    setSession({ key, generation: session.generation + (key === null ? 0 : 1) });
+  }
+  return <HostFormSession key={session.generation} {...props} />;
+}
+
+function HostFormSession({
   open,
   mode,
   host,
@@ -109,14 +236,49 @@ export default function HostFormModal({
   onOpenChange,
 }: HostFormModalProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const { isMobile } = useMediaQuery();
-  const methods = useForm<FormShape>({ defaultValues: defaultsFor(host) });
+  const methods = useForm<FormShape>({ defaultValues: defaultsFor(mode === 'edit' ? host : null) });
+  // Tags stored before the rule stay as they are: judging them would refuse every other edit of the host.
+  const validateNewTags = (tags: string[]) => {
+    const stored = methods.formState.defaultValues?.tags ?? [];
+    return rhfZodValidate(BulkAddHostSchema.shape.tags)(
+      tags.filter((tag) => !stored.includes(tag)),
+    );
+  };
   const [messageApi, messageContextHolder] = message.useMessage();
+  const [modal, modalContextHolder] = Modal.useModal();
   const [loading, setLoading] = useState(false);
+  const [fetchingPin, setFetchingPin] = useState(false);
+  const [tab, setTab] = useState('basic');
+  const [advancedTab, setAdvancedTab] = useState('adv-general');
+  const queryClient = useQueryClient();
+  const active = useRef(false);
+  const commitAddressEdit = useRef<(() => boolean) | null>(null);
+  const inboundOptionsRef = useRef(inboundOptions);
+
+  useLayoutEffect(() => {
+    inboundOptionsRef.current = inboundOptions;
+  }, [inboundOptions]);
+
+  useLayoutEffect(() => {
+    active.current = open;
+    return () => {
+      active.current = false;
+    };
+  }, [open]);
 
   const security = (useWatch({ control: methods.control, name: 'security' }) ?? 'same') as string;
   const fingerprint = (useWatch({ control: methods.control, name: 'fingerprint' }) ?? '') as string;
+  const watchedInboundIds = useWatch({ control: methods.control, name: 'inboundIds' });
+  const watchedPort = useWatch({ control: methods.control, name: 'port' });
   const watchedSnis = useWatch({ control: methods.control, name: 'snis' });
+  const watchedOverrideSni = useWatch({
+    control: methods.control,
+    name: 'overrideSniFromAddress',
+  });
+  const watchedKeepSniBlank = useWatch({ control: methods.control, name: 'keepSniBlank' });
+  const watchedAlpn = useWatch({ control: methods.control, name: 'alpn' });
   const hasMultipleSnis = Boolean(
     watchedSnis && watchedSnis.filter((s) => typeof s === 'string' && s.trim() !== '').length > 1,
   );
@@ -129,17 +291,44 @@ export default function HostFormModal({
   const watchedHosts = useWatch({ control: methods.control, name: 'hosts' });
   const hasCidr = Boolean(watchedHosts?.some((h) => typeof h === 'string' && h.includes('/')));
 
-  // React resets this during render rather than in an effect so the modal's
-  // first open frame already shows cleared fields.
-  const openHost = open ? host : null;
-  const [syncedHost, setSyncedHost] = useState(openHost);
-  if (openHost !== syncedHost) {
-    setSyncedHost(openHost);
-    if (open) {
-      methods.reset(defaultsFor(host));
-      setLoading(false);
-    }
-  }
+  const watchedTargetValues = useMemo(
+    () => ({
+      inboundIds: watchedInboundIds,
+      hosts: watchedHosts,
+      port: watchedPort,
+      security: security as BulkAddHostValues['security'],
+      snis: watchedSnis,
+      overrideSniFromAddress: watchedOverrideSni,
+      keepSniBlank: watchedKeepSniBlank,
+      alpn: watchedAlpn,
+    }),
+    [
+      watchedInboundIds,
+      watchedHosts,
+      watchedPort,
+      security,
+      watchedSnis,
+      watchedOverrideSni,
+      watchedKeepSniBlank,
+      watchedAlpn,
+    ],
+  );
+  const hostPinPlan = useMemo(
+    () => resolveHostCertPinPlan(watchedTargetValues, inboundOptions),
+    [watchedTargetValues, inboundOptions],
+  );
+  const pinScopeKey = useMemo(
+    () => hostCertPinScopeKey(watchedTargetValues, inboundOptions),
+    [watchedTargetValues, inboundOptions],
+  );
+  const fetchRemoteCertPins = useRemoteCertPin({
+    messageApi,
+    modal,
+    setLoading: setFetchingPin,
+    scopeKey: pinScopeKey,
+    getScopeKey: () => hostCertPinScopeKey(methods.getValues(), inboundOptionsRef.current),
+    active: open,
+  });
 
   const { nodes } = useNodesQuery();
 
@@ -152,13 +341,14 @@ export default function HostFormModal({
     [inboundOptions],
   );
 
-  const nodeSelectOptions = useMemo(
-    () =>
-      nodes
-        .filter((n) => n.guid)
-        .map((n) => ({ value: n.guid as string, label: n.name || n.remark || (n.guid as string) })),
-    [nodes],
-  );
+  // Copies of one server share its GUID, so one option stands for all of them.
+  const nodeSelectOptions = useMemo(() => {
+    const names = new Map<string, string[]>();
+    for (const n of nodes) {
+      if (n.guid) names.set(n.guid, [...(names.get(n.guid) ?? []), n.name || n.remark || n.guid]);
+    }
+    return Array.from(names, ([value, labels]) => ({ value, label: labels.join(', ') }));
+  }, [nodes]);
 
   const alpnOptions = useMemo(
     () => Object.values(ALPN_OPTION).map((v) => ({ value: v, label: v })),
@@ -202,6 +392,49 @@ export default function HostFormModal({
     return Array.from(snis).map((s) => ({ value: s, label: s }));
   }, [existingHosts]);
 
+  // Automatic pin fetch runs only for a single unambiguous TCP/TLS endpoint.
+  const pinFromRemote = async () => {
+    if (commitAddressEdit.current?.() === false) return;
+    const plan = resolveHostCertPinPlan(methods.getValues(), inboundOptions);
+    if (!plan.fetchable) {
+      messageApi.warning(t('pages.hosts.hints.pinFetchUnavailable'));
+      return;
+    }
+    const capturedScope = hostCertPinScopeKey(methods.getValues(), inboundOptionsRef.current);
+    const targetSource = plan.needsDefaultSettings
+      ? async () => {
+          const defaults = await queryClient.query(defaultSettingsQuery);
+          const fallback = publicHostOf(defaults).trim();
+          const address = fallback
+            ? resolveShareHost(plan.inbound, plan.inbound.nodeAddress ?? '', fallback)
+            : '';
+          if (!address) {
+            if (
+              active.current &&
+              hostCertPinScopeKey(methods.getValues(), inboundOptionsRef.current) === capturedScope
+            ) {
+              messageApi.warning(t('pages.hosts.hints.pinFetchUnavailable'));
+            }
+            return null;
+          }
+          return {
+            server: withHostPort([address], plan.port)[0],
+            sni: resolveHostEffectiveSni(plan, address),
+          };
+        }
+      : {
+          server: withHostPort([plan.address], plan.port)[0],
+          sni: resolveHostEffectiveSni(plan, plan.address),
+        };
+    await fetchRemoteCertPins(targetSource, (hashes) =>
+      methods.setValue(
+        'pinnedPeerCertSha256',
+        mergeCertPins(methods.getValues('pinnedPeerCertSha256') ?? [], hashes),
+        { shouldDirty: true },
+      ),
+    );
+  };
+
   const onFinish = async (values: FormShape) => {
     if (loading) return;
     const { enable, ...rest } = values;
@@ -209,7 +442,7 @@ export default function HostFormModal({
     const cleanedSnis = (rest.snis || []).map((s) => s.trim()).filter(Boolean);
     const payload: BulkAddHostValues = {
       ...rest,
-      hosts: (rest.hosts || []).filter((h) => h && h.trim() !== ''),
+      hosts: namedAddresses(rest.hosts ?? []),
       sni: cleanedSnis[0] ?? '',
       snis: cleanedSnis,
       sniSharedRandom: cleanedSnis.length > 1 && Boolean(rest.sniSharedRandom),
@@ -218,18 +451,20 @@ export default function HostFormModal({
     setLoading(true);
     try {
       const res = await save(payload);
-      if (res?.success) {
-        messageApi.success(
-          t(mode === 'add' ? 'pages.hosts.toasts.add' : 'pages.hosts.toasts.update'),
-        );
-        onOpenChange(false);
-      } else if (res?.msg) {
-        messageApi.error(res.msg);
-      }
+      if (active.current && res?.success) onOpenChange(false);
     } catch (err) {
       console.error(err);
     } finally {
-      setLoading(false);
+      if (active.current) setLoading(false);
+    }
+  };
+
+  const showFirstError = (errors: FieldErrors<FormShape>) => {
+    if (errors.remark || errors.inboundIds || errors.hosts || errors.tags) setTab('basic');
+    else if (errors.snis) setTab('security');
+    else if (errors.vlessRoute) {
+      setTab('advanced');
+      setAdvancedTab('adv-general');
     }
   };
 
@@ -237,25 +472,30 @@ export default function HostFormModal({
     <Modal
       open={open}
       title={t(mode === 'add' ? 'pages.hosts.addHost' : 'pages.hosts.editHost')}
-      onOk={methods.handleSubmit(onFinish)}
+      onOk={(event) => {
+        if (commitAddressEdit.current?.() === false) return;
+        void methods.handleSubmit(onFinish, showFirstError)(event);
+      }}
       onCancel={() => onOpenChange(false)}
       confirmLoading={loading}
       okText={t('save')}
       cancelText={t('cancel')}
       destroyOnHidden
       width={isMobile ? '95vw' : 760}
-      styles={{ body: { maxHeight: '70vh', overflowY: 'auto', overflowX: 'hidden' } }}
     >
       {messageContextHolder}
+      {modalContextHolder}
       <FormProvider {...methods}>
         <Form
+          className="compact-form"
           colon={false}
           labelCol={{ sm: { span: 8 } }}
           wrapperCol={{ sm: { span: 14 } }}
           labelWrap
         >
           <Tabs
-            defaultActiveKey="basic"
+            activeKey={tab}
+            onChange={setTab}
             items={[
               {
                 key: 'basic',
@@ -301,12 +541,10 @@ export default function HostFormModal({
                       tooltip={t('pages.hosts.hints.address')}
                       rules={{ validate: rhfZodValidate(BulkAddHostSchema.shape.hosts) }}
                     >
-                      <Select
-                        mode="tags"
-                        tagRender={selectTagRender}
+                      <HostAddressSelect
                         options={hostOptions}
-                        tokenSeparators={[',', ';', ' ']}
-                        placeholder="cdn.example.com, cdn2.example.com:443"
+                        commitEditRef={commitAddressEdit}
+                        validateEdit={() => void methods.trigger('hosts')}
                       />
                     </FormField>
                     {hasCidr && (
@@ -318,6 +556,12 @@ export default function HostFormModal({
                       name="port"
                       label={t('pages.hosts.fields.port')}
                       tooltip={t('pages.hosts.hints.port')}
+                      onAfterChange={(value) =>
+                        methods.setValue(
+                          'hosts',
+                          withHostPort(methods.getValues('hosts') ?? [], Number(value) || 0),
+                        )
+                      }
                     >
                       <InputNumber min={0} max={65535} />
                     </FormField>
@@ -325,9 +569,11 @@ export default function HostFormModal({
                       name="tags"
                       label={t('pages.hosts.fields.tags')}
                       tooltip={t('pages.hosts.hints.tags')}
+                      rules={{ validate: validateNewTags }}
                     >
                       <Select
                         mode="tags"
+                        maxCount={10}
                         tagRender={selectTagRender}
                         allowClear
                         tokenSeparators={[',']}
@@ -436,14 +682,45 @@ export default function HostFormModal({
                             placeholder={t('pages.inbounds.form.autoOption')}
                           />
                         </FormField>
-                        <FormField name="pinnedPeerCertSha256" label={t('pages.hosts.fields.pins')}>
-                          <Select
-                            mode="tags"
-                            tagRender={selectTagRender}
-                            allowClear
-                            tokenSeparators={[',']}
-                          />
-                        </FormField>
+                        <Form.Item
+                          htmlFor={`${uid}-pins`}
+                          label={t('pages.hosts.fields.pins')}
+                          extra={
+                            !hostPinPlan.fetchable ? (
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                {t('pages.hosts.hints.pinFetchUnavailable')}
+                              </Typography.Text>
+                            ) : undefined
+                          }
+                        >
+                          <Space.Compact block>
+                            <FormField name="pinnedPeerCertSha256" noStyle>
+                              <Select
+                                id={`${uid}-pins`}
+                                mode="tags"
+                                tagRender={selectTagRender}
+                                allowClear
+                                tokenSeparators={[',']}
+                                placeholder={t(
+                                  'pages.inbounds.form.pinnedPeerCertSha256Placeholder',
+                                )}
+                                style={{ width: 'calc(100% - 32px)' }}
+                              />
+                            </FormField>
+                            <Button
+                              icon={<CloudDownloadOutlined aria-hidden />}
+                              onClick={() => void pinFromRemote()}
+                              loading={fetchingPin}
+                              disabled={!hostPinPlan.fetchable}
+                              aria-label={t('pages.inbounds.form.pinFromRemote')}
+                              title={t(
+                                hostPinPlan.fetchable
+                                  ? 'pages.inbounds.form.pinFromRemote'
+                                  : 'pages.hosts.hints.pinFetchUnavailable',
+                              )}
+                            />
+                          </Space.Compact>
+                        </Form.Item>
                         <FormField
                           name="verifyPeerCertByName"
                           label={t('pages.hosts.fields.verifyPeerCertByName')}
@@ -505,7 +782,8 @@ export default function HostFormModal({
                 children: (
                   <Tabs
                     size="small"
-                    defaultActiveKey="adv-general"
+                    activeKey={advancedTab}
+                    onChange={setAdvancedTab}
                     items={[
                       {
                         key: 'adv-general',
@@ -527,6 +805,9 @@ export default function HostFormModal({
                               name="vlessRoute"
                               label={t('pages.hosts.fields.vlessRoute')}
                               tooltip={t('pages.hosts.hints.vlessRoute')}
+                              rules={{
+                                validate: rhfZodValidate(BulkAddHostSchema.shape.vlessRoute),
+                              }}
                             >
                               <Input placeholder="443" />
                             </FormField>
@@ -636,13 +917,6 @@ export default function HostFormModal({
                       name="mihomoX25519"
                       label={t('pages.hosts.fields.mihomoX25519')}
                       tooltip={t('pages.hosts.hints.mihomoX25519')}
-                      valueProp="checked"
-                    >
-                      <Switch />
-                    </FormField>
-                    <FormField
-                      name="shuffleHost"
-                      label={t('pages.hosts.fields.shuffleHost')}
                       valueProp="checked"
                     >
                       <Switch />

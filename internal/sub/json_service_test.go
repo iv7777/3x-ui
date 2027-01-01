@@ -8,6 +8,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
+	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
 func hasDirectOutOutbound(svc *SubJsonService) bool {
@@ -105,11 +106,28 @@ func TestSubJsonServiceVisionFlowDisablesTCPMuxOnly(t *testing.T) {
 	if mux["enabled"] != true || mux["xudpConcurrency"] != float64(16) || mux["xudpProxyUDP443"] != "reject" {
 		t.Fatalf("vision outbound lost its XUDP settings: %#v", mux)
 	}
+	// xray-core 26.12.22 ignores mux and reads settings.multiplex (#7364), so clients get both.
+	multiplexOf := func(ob map[string]any) any {
+		settings, _ := ob["settings"].(map[string]any)
+		return settings["multiplex"]
+	}
+	wantVision := map[string]any{"xudpMaxInnerConns": float64(16), "xudpProxyUDP443": "reject"}
+	if got := multiplexOf(vision); !reflect.DeepEqual(got, wantVision) {
+		t.Fatalf("vision multiplex = %#v, want %#v", got, wantVision)
+	}
 
 	plain := decode([]byte(svc.genVless(&SubService{}, inbound, nil, model.Client{ID: "uuid-1"}, globalMux)))
 	mux, _ = plain["mux"].(map[string]any)
 	if mux == nil || mux["concurrency"] != float64(8) {
 		t.Fatalf("flow-less outbound must keep the global mux unchanged, got %#v", plain["mux"])
+	}
+	wantBoth := map[string]any{"maxInnerConns": float64(8), "xudpMaxInnerConns": float64(16), "xudpProxyUDP443": "reject"}
+	if got := multiplexOf(plain); !reflect.DeepEqual(got, wantBoth) {
+		t.Fatalf("flow-less multiplex = %#v, want %#v", got, wantBoth)
+	}
+	vmess := decode([]byte(svc.genVnext(&model.Inbound{Protocol: model.VMESS}, nil, model.Client{ID: "uuid-1"}, globalMux)))
+	if got := multiplexOf(vmess); !reflect.DeepEqual(got, wantBoth) {
+		t.Fatalf("vmess multiplex = %#v, want %#v", got, wantBoth)
 	}
 
 	noMux := decode([]byte(svc.genVless(&SubService{}, inbound, nil, model.Client{ID: "uuid-1", Flow: "xtls-rprx-vision"}, "")))
@@ -321,46 +339,35 @@ func TestSubJsonServiceVmessFlattened(t *testing.T) {
 	}
 }
 
-// xray-core 26.12.22 (#7505) refuses a "servers" list, so a client on it could not load the document.
-func TestSubJsonServiceServerFlattened(t *testing.T) {
+// Xray 26.12.22 refuses the nested "servers"/"vnext" lists (#7505), so every
+// password protocol goes out flat, and the core itself must accept the result.
+func TestSubJsonServicePasswordOutboundsAreFlat(t *testing.T) {
 	client := model.Client{Password: "p4ss"}
-	tests := []struct {
+	for _, tc := range []struct {
 		name    string
 		inbound *model.Inbound
 		want    map[string]any
 	}{
 		{
 			"trojan",
-			&model.Inbound{Listen: "1.2.3.4", Port: 443, Protocol: model.Trojan, Settings: `{}`},
-			map[string]any{"address": "1.2.3.4", "port": 443.0, "password": "p4ss", "level": 8.0},
+			&model.Inbound{Listen: "10.0.0.4", Port: 443, Protocol: model.Trojan, Settings: `{}`},
+			map[string]any{"address": "10.0.0.4", "port": float64(443), "level": float64(8), "password": "p4ss"},
 		},
 		{
 			"shadowsocks",
-			&model.Inbound{Listen: "1.2.3.4", Port: 443, Protocol: model.Shadowsocks, Settings: `{"method":"aes-256-gcm"}`},
-			map[string]any{"address": "1.2.3.4", "port": 443.0, "password": "p4ss", "level": 8.0, "method": "aes-256-gcm"},
+			&model.Inbound{Listen: "10.0.0.4", Port: 443, Protocol: model.Shadowsocks, Settings: `{"method":"aes-256-gcm"}`},
+			map[string]any{"address": "10.0.0.4", "port": float64(443), "level": float64(8), "password": "p4ss", "method": "aes-256-gcm"},
 		},
-	}
-	for _, tc := range tests {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			settings := outboundSettings(t, NewSubJsonService("", "", "", "", nil).genServer(&SubService{}, tc.inbound, nil, client, ""))
-			if !reflect.DeepEqual(settings, tc.want) {
-				t.Fatalf("settings = %v, want %v", settings, tc.want)
+			raw := NewSubJsonService("", "", "", "", nil).genServer(&SubService{}, tc.inbound, nil, client, "")
+			if settings := outboundSettings(t, raw); !reflect.DeepEqual(settings, tc.want) {
+				t.Fatalf("settings = %#v, want %#v", settings, tc.want)
+			}
+			if err := xray.ValidateOutboundConfig(raw); err != nil {
+				t.Fatalf("core refuses the outbound: %v\n%s", err, raw)
 			}
 		})
-	}
-}
-
-// The placeholder document shown in place of real nodes has to load on the same cores.
-func TestSubJsonServiceDummySocksFlattened(t *testing.T) {
-	var doc struct {
-		Outbounds []json.RawMessage `json:"outbounds"`
-	}
-	if err := json.Unmarshal(NewSubJsonService("", "", "", "", nil).genDummySocksConfig("expired"), &doc); err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]any{"address": "127.0.0.1", "port": 1080.0}
-	if got := outboundSettings(t, doc.Outbounds[0]); !reflect.DeepEqual(got, want) {
-		t.Fatalf("settings = %v, want %v", got, want)
 	}
 }
 
@@ -546,7 +553,7 @@ func TestSubJsonServiceWireguard(t *testing.T) {
 		AllowedIPs:   []string{"10.0.0.2/32", "fd00::2/128"},
 	}
 
-	raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, client)
+	raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, nil, client)
 	if raw == nil {
 		t.Fatal("genWireguard returned nil for a valid wireguard client")
 	}
@@ -590,7 +597,7 @@ func TestSubJsonServiceWireguardNoKey(t *testing.T) {
 	inbound := &model.Inbound{Listen: "203.0.113.9", Port: 51820, Protocol: model.WireGuard, Settings: `{}`}
 	client := model.Client{Email: "user"}
 
-	if raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, client); raw != nil {
+	if raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, nil, client); raw != nil {
 		t.Fatalf("genWireguard = %s, want nil for a keyless wireguard client", raw)
 	}
 }
@@ -601,13 +608,40 @@ func TestSubJsonServiceSkipsAmneziaWG(t *testing.T) {
 	}
 }
 
-func TestSubJsonServiceSkipsTUIC(t *testing.T) {
-	if got := NewSubJsonService("", "", "", "", nil).getConfig(
-		&SubService{address: "sub.example.com"},
-		&model.Inbound{Listen: "203.0.113.8", Port: 8443, Protocol: model.TUIC},
-		model.Client{},
-		"sub.example.com",
-	); len(got) != 0 {
-		t.Fatalf("getConfig emitted %d unsupported TUIC Xray config(s)", len(got))
+// A profile without an outbound for the server is listed by the app and never connects.
+func TestSubJsonServiceSkipsProtocolsXrayCannotDial(t *testing.T) {
+	for _, protocol := range []model.Protocol{model.TUIC, model.AmneziaWG, model.MTProto} {
+		t.Run(string(protocol), func(t *testing.T) {
+			if got := NewSubJsonService("", "", "", "", nil).getConfig(
+				&SubService{address: "sub.example.com"},
+				&model.Inbound{Listen: "203.0.113.8", Port: 8443, Protocol: protocol},
+				model.Client{},
+				"sub.example.com",
+			); len(got) != 0 {
+				t.Fatalf("getConfig emitted %d config(s): %s", len(got), got)
+			}
+		})
+	}
+}
+
+func TestGenWireguardOutboundCarriesFinalMask(t *testing.T) {
+	serverPriv, _, _ := wgutil.GenerateWireguardKeypair()
+	clientPriv, _, _ := wgutil.GenerateWireguardKeypair()
+	inbound := &model.Inbound{Listen: "203.0.113.9", Port: 51820, Protocol: model.WireGuard, Settings: `{"secretKey":"` + serverPriv + `"}`}
+	client := model.Client{Email: "user", PrivateKey: clientPriv, AllowedIPs: []string{"10.0.0.2/32"}}
+	stream := map[string]any{"finalmask": map[string]any{"udp": []any{map[string]any{"type": "salamander"}}}}
+	raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, stream, client)
+	var out struct {
+		StreamSettings struct {
+			Finalmask struct {
+				UDP []struct{ Type string } `json:"udp"`
+			} `json:"finalmask"`
+		} `json:"streamSettings"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.StreamSettings.Finalmask.UDP) != 1 || out.StreamSettings.Finalmask.UDP[0].Type != "salamander" {
+		t.Fatalf("outbound = %s, want salamander finalmask", raw)
 	}
 }

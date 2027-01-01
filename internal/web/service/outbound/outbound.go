@@ -15,20 +15,17 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/openvpn"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // OutboundService provides business logic for managing Xray outbound configurations.
 // It handles outbound traffic monitoring and statistics.
-type OutboundService struct{}
-
-func (s *OutboundService) AddTraffic(traffics []*xray.Traffic, clientTraffics []*xray.ClientTraffic) (error, bool) {
-	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
-		return s.addOutboundTraffic(tx, traffics)
-	})
-	return err, false
+type OutboundService struct {
+	OpenVPN *openvpn.Manager
 }
 
 // saturatingAdd caps counters at database.TrafficMax: unlike the SQL paths,
@@ -41,7 +38,8 @@ func saturatingAdd(a, b int64) int64 {
 	return a + b
 }
 
-func (s *OutboundService) addOutboundTraffic(tx *gorm.DB, traffics []*xray.Traffic) error {
+// AddTrafficTx writes outbound deltas in the caller's accounting transaction.
+func (s *OutboundService) AddTrafficTx(tx *gorm.DB, traffics []*xray.Traffic) error {
 	if len(traffics) == 0 {
 		return nil
 	}
@@ -49,25 +47,29 @@ func (s *OutboundService) addOutboundTraffic(tx *gorm.DB, traffics []*xray.Traff
 	var err error
 
 	for _, traffic := range traffics {
-		if traffic.IsOutbound {
+		if traffic == nil || !traffic.IsOutbound || (traffic.Up == 0 && traffic.Down == 0) {
+			continue
+		}
+		var outbound model.OutboundTraffics
 
-			var outbound model.OutboundTraffics
+		q := tx.Model(&model.OutboundTraffics{}).Where("tag = ?", traffic.Tag)
+		// The row is saved whole below; unlocked, a reset that commits in between is undone.
+		if tx.Name() == database.DialectPostgres {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		err = q.FirstOrCreate(&outbound).Error
+		if err != nil {
+			return err
+		}
 
-			err = tx.Model(&model.OutboundTraffics{}).Where("tag = ?", traffic.Tag).
-				FirstOrCreate(&outbound).Error
-			if err != nil {
-				return err
-			}
+		outbound.Tag = traffic.Tag
+		outbound.Up = saturatingAdd(outbound.Up, traffic.Up)
+		outbound.Down = saturatingAdd(outbound.Down, traffic.Down)
+		outbound.Total = saturatingAdd(outbound.Up, outbound.Down)
 
-			outbound.Tag = traffic.Tag
-			outbound.Up = saturatingAdd(outbound.Up, traffic.Up)
-			outbound.Down = saturatingAdd(outbound.Down, traffic.Down)
-			outbound.Total = saturatingAdd(outbound.Up, outbound.Down)
-
-			err = tx.Save(&outbound).Error
-			if err != nil {
-				return err
-			}
+		err = tx.Save(&outbound).Error
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -281,20 +283,7 @@ func extractOutboundEndpoints(ob map[string]any) []string {
 		}
 	}
 	switch protocol {
-	case "vmess", "vless", "trojan", "shadowsocks", "http", "socks":
-		// A tested outbound can still carry the nested list xray-core 26.12.22 removed (#7505).
-		for _, key := range []string{"vnext", "servers"} {
-			servers, _ := settings[key].([]any)
-			for _, sv := range servers {
-				if sm, ok := sv.(map[string]any); ok {
-					addServer(sm["address"], sm["port"])
-				}
-			}
-		}
-		if len(out) == 0 {
-			addServer(settings["address"], settings["port"])
-		}
-	case "hysteria", "masque":
+	case "vmess", "vless", "trojan", "shadowsocks", "http", "socks", "hysteria", "masque":
 		addServer(settings["address"], settings["port"])
 	case "wireguard":
 		if peers, ok := settings["peers"].([]any); ok {

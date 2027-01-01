@@ -1,5 +1,14 @@
 import type { XraySettingsValue } from '@/hooks/useXraySetting';
+import {
+  dialerProxyRefs,
+  externalOutboundTags,
+  isDefaultOutbound,
+  isOutboundDisabled,
+  selectorMatches,
+  type ExternalOutbounds,
+} from '@/lib/xray/outbound-availability';
 import { freedomDomainStrategyFromWire } from '@/lib/xray/outbound-form-adapter';
+import { toMatcherEntries } from '../routing/helpers';
 import { blockedSettings, directSettings } from './constants';
 
 // Freedom resolves through the socket layer, so the outbound root and its own
@@ -61,25 +70,28 @@ export function setDirectFreedomStrategy(t: XraySettingsValue, next: string): vo
   else ob.streamSettings = stream;
 }
 
+type Rule = Record<string, unknown>;
+
+// Basic Routing speaks for all traffic, so a rule narrowed by any other key, switched off or
+// named by someone belongs to its author.
+function isBasicRule(rule: Rule | null | undefined, outboundTag: string, property: string) {
+  if (!rule || rule.outboundTag !== outboundTag || rule.enabled === false) return false;
+  if (rule[property] == null) return false;
+  const basicKeys = ['type', 'enabled', 'outboundTag', property];
+  return Object.entries(rule).every(
+    ([key, value]) => basicKeys.includes(key) || value == null || value === '',
+  );
+}
+
 export function ruleGetter(
   t: XraySettingsValue | null,
   outboundTag: string,
   property: string,
 ): string[] {
-  if (!t?.routing?.rules) return [];
-  const out: string[] = [];
-  for (const rule of t.routing.rules) {
-    if (
-      rule &&
-      Object.prototype.hasOwnProperty.call(rule, property) &&
-      Object.prototype.hasOwnProperty.call(rule, 'outboundTag') &&
-      rule.outboundTag === outboundTag
-    ) {
-      const v = (rule as Record<string, unknown>)[property];
-      if (Array.isArray(v)) out.push(...(v as string[]));
-    }
-  }
-  return out;
+  const rules = (t?.routing?.rules ?? []) as Rule[];
+  return rules
+    .filter((rule) => isBasicRule(rule, outboundTag, property))
+    .flatMap((rule) => toMatcherEntries(rule[property]));
 }
 
 export function ruleSetter(
@@ -89,45 +101,28 @@ export function ruleSetter(
   data: string[],
 ): void {
   if (!t.routing) return;
-  if (!Array.isArray(t.routing.rules)) t.routing.rules = [];
-  const current = ruleGetter(t, outboundTag, property);
-  if (current.length === 0) {
-    t.routing.rules.push({ type: 'field', outboundTag, [property]: data });
-    return;
-  }
-  const next: typeof t.routing.rules = [];
-  let inserted = false;
-  for (const rule of t.routing.rules) {
-    const matches =
-      rule &&
-      Object.prototype.hasOwnProperty.call(rule, property) &&
-      Object.prototype.hasOwnProperty.call(rule, 'outboundTag') &&
-      rule.outboundTag === outboundTag;
-    if (matches) {
-      if (!inserted && data.length > 0) {
-        (rule as Record<string, unknown>)[property] = data;
-        next.push(rule);
-        inserted = true;
-      }
-    } else {
-      next.push(rule);
-    }
-  }
-  t.routing.rules = next;
+  const rules = (t.routing.rules ?? []) as Rule[];
+  const own = rules.find((rule) => isBasicRule(rule, outboundTag, property));
+  const next = rules.filter((rule) => rule === own || !isBasicRule(rule, outboundTag, property));
+  if (own && data.length > 0) own[property] = data;
+  else if (own) next.splice(next.indexOf(own), 1);
+  else if (data.length > 0) next.push({ type: 'field', outboundTag, [property]: data });
+  t.routing.rules = next as typeof t.routing.rules;
 }
 
-export function syncOutbound(t: XraySettingsValue, tag: string, settings: Record<string, unknown>) {
+export function syncOutbound(
+  t: XraySettingsValue,
+  tag: string,
+  settings: Record<string, unknown>,
+  external?: ExternalOutbounds,
+) {
   if (!t.outbounds || !t.routing) return;
   const rules = t.routing.rules || [];
   const haveRules = rules.some((r) => r?.outboundTag === tag);
   const idx = t.outbounds.findIndex((o) => o?.tag === tag);
-  if (!haveRules && idx > 0) t.outbounds.splice(idx, 1);
+  // The default is the first outbound the core runs, which a disabled one ahead of it moves.
+  if (!haveRules && idx > 0 && !isDefaultOutbound(t, idx, external)) t.outbounds.splice(idx, 1);
   if (haveRules && idx < 0) t.outbounds.push(settings as never);
-}
-
-export function getDefaultOutboundTag(t: XraySettingsValue | null): string {
-  const tag = t?.outbounds?.[0]?.tag;
-  return typeof tag === 'string' && tag.length > 0 ? tag : 'direct';
 }
 
 export function setDefaultOutboundTag(t: XraySettingsValue, tag: string): void {
@@ -147,35 +142,61 @@ export function setDefaultOutboundTag(t: XraySettingsValue, tag: string): void {
   }
 }
 
+// A selector is a tag prefix: it stays while it matches something, and the renamed outbound joins
+// under its new tag when the prefix no longer reaches it.
+function renameInSelector(
+  selector: string[],
+  oldTag: string,
+  newTag: string,
+  otherTags: string[],
+): string[] {
+  const next = selector.flatMap((entry) => {
+    if (!oldTag.startsWith(entry)) return [entry];
+    const reachesNew = newTag.startsWith(entry);
+    if (selectorMatches(otherTags, entry)) return reachesNew ? [entry] : [entry, newTag];
+    return reachesNew && entry !== oldTag ? [entry] : [newTag];
+  });
+  return [...new Set(next)];
+}
+
+/** Repoints what named an outbound; call it once the outbound itself carries the new tag. */
 export function propagateOutboundTagRename(
   t: XraySettingsValue,
   oldTag: string,
   newTag: string,
+  external: ExternalOutbounds = {},
 ): void {
   if (!oldTag || !newTag || oldTag === newTag) return;
 
-  const rules = t.routing?.rules;
-  if (Array.isArray(rules)) {
-    for (const rule of rules) {
-      if (rule?.outboundTag === oldTag) rule.outboundTag = newTag;
-    }
+  const externalTags = externalOutboundTags(external);
+  const outbounds = (Array.isArray(t.outbounds) ? t.outbounds : []) as (Outbound | null)[];
+  const stillRuns = (o: Outbound | null) => o?.tag === oldTag && !isOutboundDisabled(o);
+  if (externalTags.includes(oldTag) || outbounds.some(stillRuns)) return;
+
+  for (const rule of Array.isArray(t.routing?.rules) ? t.routing.rules : []) {
+    if (rule?.outboundTag === oldTag) rule.outboundTag = newTag;
   }
 
-  const balancers = t.routing?.balancers;
-  if (Array.isArray(balancers)) {
-    for (const balancer of balancers) {
-      if (balancer?.fallbackTag === oldTag) balancer.fallbackTag = newTag;
-      if (Array.isArray(balancer?.selector)) {
-        balancer.selector = balancer.selector.map((sel) => (sel === oldTag ? newTag : sel));
-      }
-    }
+  const ownTags = outbounds.map((o) => o?.tag);
+  const otherTags = [...externalTags, ...ownTags].filter(
+    (tag): tag is string => typeof tag === 'string' && tag !== '' && tag !== newTag,
+  );
+  const repoint = (holder: unknown, key: 'selector' | 'subjectSelector') => {
+    const list = (holder as Outbound | null | undefined)?.[key];
+    if (!Array.isArray(list)) return;
+    (holder as Outbound)[key] = renameInSelector(list, oldTag, newTag, otherTags);
+  };
+  for (const balancer of Array.isArray(t.routing?.balancers) ? t.routing.balancers : []) {
+    if (balancer?.fallbackTag === oldTag) balancer.fallbackTag = newTag;
+    repoint(balancer, 'selector');
+  }
+  repoint(t.observatory, 'subjectSelector');
+  repoint(t.burstObservatory, 'subjectSelector');
+
+  for (const ref of outbounds.flatMap(dialerProxyRefs)) {
+    if (ref.tag === oldTag) ref.set(newTag);
   }
 
-  if (Array.isArray(t.outbounds)) {
-    for (const outbound of t.outbounds) {
-      const sockopt = (outbound as { streamSettings?: { sockopt?: { dialerProxy?: string } } })
-        ?.streamSettings?.sockopt;
-      if (sockopt?.dialerProxy === oldTag) sockopt.dialerProxy = newTag;
-    }
-  }
+  const geodata = t.geodata as Outbound | null | undefined;
+  if (geodata?.outbound === oldTag) geodata.outbound = newTag;
 }

@@ -23,6 +23,7 @@ interface RowActionsMenuProps {
   hasClients: boolean;
   onClick: (key: RowAction) => void;
   isMobile?: boolean;
+  canMove?: boolean;
 }
 
 export function buildRowActionsMenu({
@@ -31,18 +32,21 @@ export function buildRowActionsMenu({
   t,
   isMobile,
   hasClients,
+  canMove,
 }: {
   record: DBInboundRecord;
   subEnable: boolean;
   t: (k: string) => string;
   isMobile?: boolean;
   hasClients?: boolean;
+  canMove?: boolean;
 }): MenuProps['items'] {
   const items: MenuProps['items'] = [];
+  const multiUser = isInboundMultiUser(record);
   if (isMobile) {
     items.push({ key: 'edit', icon: <EditOutlined aria-hidden />, label: t('edit') });
   }
-  if (isInboundMultiUser(record)) {
+  if (multiUser) {
     items.push({
       key: 'export',
       icon: <ExportOutlined aria-hidden />,
@@ -55,7 +59,8 @@ export function buildRowActionsMenu({
         label: `${t('pages.inbounds.export')} — ${t('pages.settings.subSettings')}`,
       });
     }
-  } else {
+  }
+  if (!multiUser || record.isWireguard || record.isAmneziawg) {
     items.push({
       key: 'showInfo',
       icon: <InfoCircleOutlined aria-hidden />,
@@ -77,14 +82,21 @@ export function buildRowActionsMenu({
     icon: <BlockOutlined aria-hidden />,
     label: t('pages.inbounds.clone'),
   });
-  if (isInboundMultiUser(record)) {
+  if (canMove) {
+    items.push({
+      key: 'move',
+      icon: <RetweetOutlined aria-hidden />,
+      label: t('pages.inbounds.move.title'),
+    });
+  }
+  if (multiUser) {
     items.push({
       key: 'attachExisting',
       icon: <UsergroupAddOutlined aria-hidden />,
       label: t('pages.inbounds.attachExistingClients'),
     });
   }
-  if (isInboundMultiUser(record) && hasClients) {
+  if (multiUser && hasClients) {
     items.push({
       key: 'attachClients',
       icon: <UsergroupAddOutlined aria-hidden />,
@@ -119,10 +131,16 @@ export function buildRowActionsMenu({
   return items;
 }
 
-export function RowActionsCell({ record, subEnable, hasClients, onClick }: RowActionsMenuProps) {
+export function RowActionsCell({
+  record,
+  subEnable,
+  hasClients,
+  onClick,
+  canMove,
+}: RowActionsMenuProps) {
   const { t } = useTranslation();
   return (
-    <div className="action-buttons">
+    <div className="inbound-row-actions">
       <Button
         type="text"
         size="small"
@@ -134,7 +152,7 @@ export function RowActionsCell({ record, subEnable, hasClients, onClick }: RowAc
       <Dropdown
         trigger={['click']}
         menu={{
-          items: buildRowActionsMenu({ record, subEnable, t, hasClients }),
+          items: buildRowActionsMenu({ record, subEnable, t, hasClients, canMove }),
           onClick: ({ key }) => onClick(key as RowAction),
         }}
       >

@@ -1,10 +1,12 @@
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
 import type { HostRecord } from '@/schemas/api/host';
+import type { InboundSummaryCounts } from '@/generated/types';
 
 export interface StreamHints {
   network: string;
   isTls: boolean;
   isReality: boolean;
+  isUdp: boolean;
 }
 
 export type ProtocolFlags = {
@@ -45,7 +47,12 @@ export interface ClientCountEntry {
   depleted: string[];
   expiring: string[];
   online: string[];
+  onlineAttribution?: 'pending' | 'unavailable' | 'inbound' | 'node' | 'unsupported';
+  summary?: InboundSummaryCounts;
+  onlineTotal?: number | null;
 }
+
+export type ClientBadgeCategory = 'active' | 'disabled' | 'depleted' | 'online';
 
 export interface InboundSpeedEntry {
   up: number;
@@ -53,6 +60,7 @@ export interface InboundSpeedEntry {
 }
 
 export type RowAction =
+  | 'move'
   | 'edit'
   | 'showInfo'
   | 'export'
@@ -61,6 +69,10 @@ export type RowAction =
   | 'delete'
   | 'resetTraffic'
   | 'delAllClients'
+  | 'attachClients'
+  | 'attachExisting'
+  | 'detachClients'
+  | 'addToGroup'
   | 'clone';
 
 export type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds';
@@ -68,8 +80,7 @@ export type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds';
 export interface InboundListProps {
   dbInbounds: DBInboundRecord[];
   clientCount: Record<number, ClientCountEntry>;
-  onlineClients: string[];
-  lastOnlineMap: Record<string, number>;
+  clientCountsPending: boolean;
   inboundSpeed: Record<number, InboundSpeedEntry>;
   expireDiff: number;
   trafficDiff: number;

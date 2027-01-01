@@ -17,8 +17,9 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 
 import { useGeodataCategories, useGeodataEntries, useGeodataFiles } from '@/api/queries/useGeodata';
+import { useDatepicker } from '@/hooks/useDatepicker';
 import { canonicalToken, mergeSelection, selectionFromValue, tokenFor } from '@/lib/xray/geoTokens';
-import { SizeFormatter } from '@/utils';
+import { IntlUtil, SizeFormatter } from '@/utils';
 import type { GeoCategory, GeoEntry, GeoFile, GeoKind } from '@/generated/types';
 
 import './GeoBrowserModal.css';
@@ -64,7 +65,9 @@ export default function GeoBrowserModal({
   onApply,
   onClose,
 }: GeoBrowserModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const { datepicker } = useDatepicker();
+  const count = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language]);
   const [file, setFile] = useState<string | undefined>(undefined);
   const [categoryQuery, setCategoryQuery] = useState('');
   const [activeCode, setActiveCode] = useState<string | undefined>(undefined);
@@ -78,6 +81,14 @@ export default function GeoBrowserModal({
 
   const filesQuery = useGeodataFiles(open);
   const files = useMemo(() => databasesFor(filesQuery.data ?? [], kind), [filesQuery.data, kind]);
+  const anyCaseFiles = useMemo(
+    () => (filesQuery.data ?? []).filter((f) => f.caseInsensitive).map((f) => f.name),
+    [filesQuery.data],
+  );
+  const canonical = useCallback(
+    (token: string) => canonicalToken(token, anyCaseFiles),
+    [anyCaseFiles],
+  );
   const activeFile = useMemo(
     () => files.find((candidate) => candidate.name === file),
     [files, file],
@@ -145,7 +156,7 @@ export default function GeoBrowserModal({
     const tokens = categories.map((category) => tokenFor(file, category.code, fileKind));
     setKnown(new Set([...known, ...tokens]));
     setSeededFiles(new Set(seededFiles).add(file));
-    const fromValue = selectionFromValue(value, new Set(tokens));
+    const fromValue = selectionFromValue(value, new Set(tokens), anyCaseFiles);
     if (fromValue.length > 0) {
       setSelected((previous) => [
         ...previous,
@@ -165,37 +176,32 @@ export default function GeoBrowserModal({
   // category as the geosite:cn this modal generates.
   const selectedCodes = useMemo(() => {
     if (!file) return [];
-    const chosen = new Set(selected.map(canonicalToken));
+    const chosen = new Set(selected.map(canonical));
     return categories
-      .filter((category) => chosen.has(canonicalToken(tokenFor(file, category.code, fileKind))))
+      .filter((category) => chosen.has(canonical(tokenFor(file, category.code, fileKind))))
       .map((category) => category.code);
-  }, [categories, file, fileKind, selected]);
+  }, [canonical, categories, file, fileKind, selected]);
 
   const toggle = useCallback(
     (codes: string[]) => {
       if (!file) return;
       const chosen = new Set(codes.map((code) => tokenFor(file, code, fileKind)));
-      const chosenCanonical = new Set([...chosen].map(canonicalToken));
+      const chosenCanonical = new Set([...chosen].map(canonical));
       // The table reports keys for the rows it currently shows, so a selection
       // made before the search box was narrowed must survive untouched.
       const shown = new Set(
-        visibleCategories.map((category) =>
-          canonicalToken(tokenFor(file, category.code, fileKind)),
-        ),
+        visibleCategories.map((category) => canonical(tokenFor(file, category.code, fileKind))),
       );
       setSelected((previous) => {
         const kept = previous.filter((token) => {
-          const canonical = canonicalToken(token);
-          return !shown.has(canonical) || chosenCanonical.has(canonical);
+          const normal = canonical(token);
+          return !shown.has(normal) || chosenCanonical.has(normal);
         });
-        const keptCanonical = new Set(kept.map(canonicalToken));
-        return [
-          ...kept,
-          ...[...chosen].filter((token) => !keptCanonical.has(canonicalToken(token))),
-        ];
+        const keptCanonical = new Set(kept.map(canonical));
+        return [...kept, ...[...chosen].filter((token) => !keptCanonical.has(canonical(token)))];
       });
     },
-    [visibleCategories, file, fileKind],
+    [canonical, visibleCategories, file, fileKind],
   );
 
   const categoryColumns: ColumnsType<GeoCategory> = useMemo(
@@ -222,10 +228,10 @@ export default function GeoBrowserModal({
         dataIndex: 'entries',
         align: 'right',
         width: 90,
-        render: (entries: number) => <span className="geo-count">{entries.toLocaleString()}</span>,
+        render: (entries: number) => <span className="geo-count">{count.format(entries)}</span>,
       },
     ],
-    [t],
+    [t, count],
   );
 
   const entryRows: GeoEntryRow[] = useMemo(
@@ -262,9 +268,9 @@ export default function GeoBrowserModal({
 
   const meta = activeFile
     ? t('pages.xray.geoBrowser.fileMeta', {
-        count: activeFile.categories.toLocaleString(),
+        count: count.format(activeFile.categories),
         size: SizeFormatter.sizeFormat(activeFile.size),
-        date: new Date(activeFile.modifiedAt).toLocaleString(),
+        date: IntlUtil.formatDate(activeFile.modifiedAt, datepicker),
       })
     : '';
 
@@ -276,7 +282,7 @@ export default function GeoBrowserModal({
           ? 'pages.xray.geoBrowser.subnetsCount'
           : 'pages.xray.geoBrowser.entriesCount',
         {
-          count: activeCategory.entries.toLocaleString(),
+          count: count.format(activeCategory.entries),
         },
       )
     : '';
@@ -287,7 +293,7 @@ export default function GeoBrowserModal({
       title={t('pages.xray.geoBrowser.title')}
       width={880}
       onCancel={onClose}
-      onOk={() => onApply(mergeSelection(value, selected, known))}
+      onOk={() => onApply(mergeSelection(value, selected, known, anyCaseFiles))}
       okText={t('pages.xray.geoBrowser.apply')}
       cancelText={t('close')}
       className="geo-browser-modal"
@@ -341,7 +347,7 @@ export default function GeoBrowserModal({
               }
               disabled={visibleCategories.length === 0}
             >
-              {`${t('pages.xray.geoBrowser.selectFound')} (${visibleCategories.length.toLocaleString()})`}
+              {`${t('pages.xray.geoBrowser.selectFound')} (${count.format(visibleCategories.length)})`}
             </Button>
             <span className="geo-meta">{meta}</span>
           </div>
@@ -424,9 +430,9 @@ export default function GeoBrowserModal({
                       onChange={setEntryPage}
                       showTotal={(total, range) =>
                         t('pages.xray.geoBrowser.shownRange', {
-                          from: range[0].toLocaleString(),
-                          to: range[1].toLocaleString(),
-                          total: total.toLocaleString(),
+                          from: count.format(range[0]),
+                          to: count.format(range[1]),
+                          total: count.format(total),
                         })
                       }
                     />

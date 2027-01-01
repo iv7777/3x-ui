@@ -1,6 +1,7 @@
-import { lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -14,6 +15,7 @@ import {
   message,
 } from 'antd';
 
+import { subscriptionUrl } from '@/lib/clients/subscription-url';
 import { setMessageInstance } from '@/utils/messageBus';
 import {
   ArrowUpOutlined,
@@ -22,14 +24,16 @@ import {
   BarsOutlined,
 } from '@ant-design/icons';
 
-import { HttpUtil, SizeFormatter, RandomUtil } from '@/utils';
+import { HttpUtil, Msg, SizeFormatter, RandomUtil } from '@/utils';
 import { buildClonePayload } from '@/lib/xray/inbound-clone';
 import { NODE_ELIGIBLE_PROTOCOLS } from '@/lib/xray/node-protocols';
 import {
+  genAmneziaWGConfigs,
   genAmneziaWGLinks,
-  genInboundLinks,
+  genWireguardConfigs,
   genWireguardLinks,
   preferPublicHost,
+  type GenTunnelFanoutInput,
 } from '@/lib/xray/inbound-link';
 import { inboundFromDb } from '@/lib/xray/inbound-from-db';
 import { Protocols } from '@/schemas/primitives';
@@ -37,49 +41,67 @@ import { coerceInboundJsonField, type DBInbound } from '@/models/dbinbound';
 import { useTheme } from '@/hooks/useTheme';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useWebSocket } from '@/hooks/useWebSocket';
+import { fetchInboundDetail } from '@/api/inboundInfo';
+import { fetchInboundLinks } from '@/api/shareLinks';
 import { useNodesQuery } from '@/api/queries/useNodesQuery';
 import { useHostsQuery } from '@/api/queries/useHostsQuery';
-import { withHostEndpoints } from '@/lib/hosts/host-link';
+import { hostLinksClosed, withHostEndpoints } from '@/lib/hosts/host-link';
 import AppSidebar from '@/layouts/AppSidebar';
 const TextModal = lazy(() => import('@/components/feedback/TextModal'));
 import type { TextModalTab } from '@/components/feedback/TextModal';
 const PromptModal = lazy(() => import('@/components/feedback/PromptModal'));
 
 import { useInbounds } from './useInbounds';
+import { summaryTableState } from './summaryQuery';
+import { fetchInboundPeerEndpoints } from './info/peerPages';
 import { InboundList } from './list';
+import type { GeneralAction, RowAction } from './list/types';
+import HeldInboundsNotice from './HeldInboundsNotice';
 import { LazyMount } from '@/components/utility';
 const InboundFormModal = lazy(() => import('./form/InboundFormModal'));
 const CloneInboundModal = lazy(() => import('./CloneInboundModal'));
-const InboundInfoModal = lazy(() => import('./info/InboundInfoModal'));
+const MoveInboundModal = lazy(() => import('./MoveInboundModal'));
+const InboundInfoModal = lazy(() => import('./info/PagedInboundInfoModal'));
 const AttachClientsModal = lazy(() => import('./clients/AttachClientsModal'));
 const AttachExistingClientsModal = lazy(() => import('./clients/AttachExistingClientsModal'));
 const DetachClientsModal = lazy(() => import('./clients/DetachClientsModal'));
 const AddClientsToGroupModal = lazy(() => import('./clients/AddClientsToGroupModal'));
 
-type RowAction =
-  | 'edit'
-  | 'showInfo'
-  | 'export'
-  | 'subs'
-  | 'clipboard'
-  | 'delete'
-  | 'resetTraffic'
-  | 'delAllClients'
-  | 'attachClients'
-  | 'attachExisting'
-  | 'detachClients'
-  | 'addToGroup'
-  | 'clone';
+const subscriptionExportBatchSize = 4;
 
-type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds';
+export default function InboundsPage({ summaryMode = false }: { summaryMode?: boolean }) {
+  const generation = useRef(0);
+  const [viewGeneration, setViewGeneration] = useState(0);
+  const resetView = useCallback(() => {
+    setViewGeneration(++generation.current);
+  }, []);
+  const inbounds = useInbounds(summaryMode, resetView);
+  const isCurrentView = useCallback(() => generation.current === viewGeneration, [viewGeneration]);
+  useWebSocket({
+    traffic: inbounds.applyTrafficEvent,
+    client_stats: inbounds.applyClientStatsEvent,
+  });
 
-interface ClientMatchTarget {
-  id?: string;
-  email?: string;
-  password?: string;
+  // Discard selections and dialogs with the read model. Inbound IDs can be reused.
+  return (
+    <InboundsPageView
+      key={viewGeneration}
+      summaryMode={summaryMode}
+      inbounds={inbounds}
+      isCurrentView={isCurrentView}
+    />
+  );
 }
 
-export default function InboundsPage() {
+function InboundsPageView({
+  summaryMode,
+  inbounds,
+  isCurrentView,
+}: {
+  summaryMode: boolean;
+  inbounds: ReturnType<typeof useInbounds>;
+  isCurrentView: () => boolean;
+}) {
   const { t } = useTranslation();
   const { isDark, isUltra, antdThemeConfig } = useTheme();
   const { isMobile } = useMediaQuery();
@@ -87,9 +109,17 @@ export default function InboundsPage() {
   const {
     fetched,
     fetchError,
+    refreshError,
+    retryList,
+    defaultsReady,
+    defaultsError,
+    retryDefaults,
     dbInbounds,
     clientCount,
-    onlineClients,
+    clientCountsPending,
+    onlineAttributionError,
+    retryingOnlineAttribution,
+    retryOnlineAttribution,
     lastOnlineMap,
     inboundSpeed,
     totals,
@@ -101,9 +131,8 @@ export default function InboundsPage() {
     ipLimitEnable,
     refresh,
     hydrateInbound,
-    applyTrafficEvent,
-    applyClientStatsEvent,
-  } = useInbounds();
+    loadLastOnline,
+  } = inbounds;
 
   const [modal, modalContextHolder] = Modal.useModal();
   const [messageApi, messageContextHolder] = message.useMessage();
@@ -111,17 +140,26 @@ export default function InboundsPage() {
     setMessageInstance(messageApi);
   }, [messageApi]);
 
-  const { nodes: nodesList, fetched: nodesFetched } = useNodesQuery();
-  // MTProto share links are generated from this list, so an empty one must mean
-  // "no hosts" and not "not loaded yet" — the gate below waits for it.
+  const {
+    nodes: nodesList,
+    fetched: nodesFetched,
+    loading: nodesLoading,
+    fetchError: nodesError,
+    refetch: refetchNodes,
+  } = useNodesQuery();
+  const [moveTarget, setMoveTarget] = useState<DBInbound | null>(null);
   const {
     hosts,
     fetched: hostsFetched,
+    loading: hostsLoading,
     fetchError: hostsFetchError,
+    refreshError: hostsRefreshError,
     refetch: refetchHosts,
   } = useHostsQuery();
-  // A background refetch that fails while rows are still cached is not fatal.
-  const hostsError = hosts.length > 0 ? '' : hostsFetchError;
+  const hostsError = hostsFetchError || hostsRefreshError;
+  const hostsReady = hostsFetched && !hostsLoading && !hostsError;
+  const nodesReady = nodesFetched && !nodesLoading && !nodesError;
+  const tableState = summaryTableState(fetched && !fetchError, !fetched, !!fetchError);
   const nodesById = useMemo(() => {
     const map = new Map<number, ReturnType<typeof useNodesQuery>['nodes'][number]>();
     for (const n of nodesList || []) map.set(n.id, n);
@@ -152,18 +190,14 @@ export default function InboundsPage() {
     return map;
   }, [dbInbounds]);
 
-  useWebSocket({
-    traffic: applyTrafficEvent,
-    client_stats: applyClientStatsEvent,
-  });
-
   const [formOpen, setFormOpen] = useState(false);
   const [formMode, setFormMode] = useState<'add' | 'edit'>('add');
   const [formDbInbound, setFormDbInbound] = useState<DBInbound | null>(null);
 
-  const [infoOpen, setInfoOpen] = useState(false);
-  const [infoDbInbound, setInfoDbInbound] = useState<DBInbound | null>(null);
-  const [infoClientIndex, setInfoClientIndex] = useState(0);
+  const [infoTarget, setInfoTarget] = useState<{
+    inbound: DBInbound;
+    projectInbound: (detail: DBInbound) => DBInbound;
+  } | null>(null);
 
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachSource, setAttachSource] = useState<DBInbound | null>(null);
@@ -173,7 +207,7 @@ export default function InboundsPage() {
   const [detachSource, setDetachSource] = useState<DBInbound | null>(null);
 
   const [groupOpen, setGroupOpen] = useState(false);
-  const [groupSource, setGroupSource] = useState<DBInbound | null>(null);
+  const [groupSourceID, setGroupSourceID] = useState<number | null>(null);
 
   const [cloneOpen, setCloneOpen] = useState(false);
   const [cloneSource, setCloneSource] = useState<DBInbound | null>(null);
@@ -205,8 +239,8 @@ export default function InboundsPage() {
   );
 
   const infoNodeAddress = useMemo(
-    () => hostOverrideFor(infoDbInbound),
-    [infoDbInbound, hostOverrideFor],
+    () => hostOverrideFor(infoTarget?.inbound ?? null),
+    [infoTarget, hostOverrideFor],
   );
 
   const openText = useCallback(
@@ -284,97 +318,93 @@ export default function InboundsPage() {
     [],
   );
 
-  const checkFallback = useCallback(
-    (dbInbound: DBInbound): DBInbound => {
+  const resolveFallbackMaster = useCallback(
+    async (dbInbound: DBInbound): Promise<DBInbound | null> => {
       const parent = dbInbound?.fallbackParent;
-      if (parent?.masterId) {
-        const master = dbInbounds.find((ib) => ib.id === parent.masterId);
-        if (master) return projectChildThroughMaster(dbInbound, master);
+      if (parent?.masterId) return fetchInboundDetail(parent.masterId, { silent: true });
+      if (!dbInbound?.listen?.startsWith?.('@')) return null;
+      if (summaryMode) {
+        const masterId = dbInbound.legacyFallbackMasterId;
+        return masterId ? fetchInboundDetail(masterId, { silent: true }) : null;
       }
-      if (!dbInbound?.listen?.startsWith?.('@')) return dbInbound;
       for (const candidate of dbInbounds) {
         if (candidate.id === dbInbound.id) continue;
         if ((candidate.nodeId ?? 0) !== (dbInbound.nodeId ?? 0)) continue;
         if (!['trojan', 'vless'].includes(candidate.protocol)) continue;
         const candStream = coerceInboundJsonField(candidate.streamSettings) as { network?: string };
         if (candStream.network !== 'tcp') continue;
-        const candSettings = coerceInboundJsonField(candidate.settings) as {
-          fallbacks?: { dest?: string }[];
-        };
-        const fallbacks = candSettings.fallbacks || [];
-        if (!fallbacks.find((f) => f.dest === dbInbound.listen)) continue;
-        return projectChildThroughMaster(dbInbound, candidate);
+        const { fallbacks } = coerceInboundJsonField(candidate.settings);
+        if (
+          Array.isArray(fallbacks) &&
+          fallbacks.some((fallback) => fallback?.dest === dbInbound.listen)
+        )
+          return candidate;
       }
-      return dbInbound;
+      return null;
     },
-    [dbInbounds, projectChildThroughMaster],
+    [dbInbounds, summaryMode],
   );
 
-  const findClientIndex = useCallback((dbInbound: DBInbound, client: ClientMatchTarget | null) => {
-    if (!client) return 0;
-    const settings = coerceInboundJsonField(dbInbound.settings) as {
-      clients?: ClientMatchTarget[];
-    };
-    const clients = settings.clients || [];
-    const idx = clients.findIndex((c) => {
-      if (!c) return false;
-      switch (dbInbound.protocol) {
-        case 'trojan':
-        case 'shadowsocks':
-        case 'masque':
-          return c.password === client.password && c.email === client.email;
-        default:
-          return c.id === client.id && c.email === client.email;
-      }
-    });
-    return idx >= 0 ? idx : 0;
-  }, []);
-
   const exportInboundLinks = useCallback(
-    (dbInbound: DBInbound) => {
-      const projected = checkFallback(dbInbound);
+    async (dbInbound: DBInbound, superseded: () => boolean) => {
+      const title = t('pages.inbounds.exportLinksTitle');
+      const fileName = dbInbound.remark || 'inbound';
+      const isAmneziaWG = dbInbound.protocol === Protocols.AMNEZIAWG;
+      if (!dbInbound.isWireguard && !isAmneziaWG) {
+        let links: string[];
+        try {
+          links = await fetchInboundLinks(dbInbound.id);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : '';
+          HttpUtil._handleMsg(new Msg(false, reason || t('somethingWentWrong')));
+          return;
+        }
+        if (!superseded()) openText({ title, content: links.join('\r\n'), fileName });
+        return;
+      }
       const hostOverride = hostOverrideFor(dbInbound);
       const fallbackHostname = preferPublicHost(window.location.hostname, subSettings.publicHost);
+      const baseInbound = inboundFromDb(dbInbound);
+      if (hostLinksClosed(baseInbound, dbInbound.id, hosts)) {
+        openText({ title, content: '', fileName });
+        return;
+      }
+      let peerEndpoints: GenTunnelFanoutInput['peerEndpoints'];
+      const { clients } = coerceInboundJsonField(dbInbound.settings);
+      if (Array.isArray(clients) && clients.length > 0) {
+        try {
+          peerEndpoints = await fetchInboundPeerEndpoints(dbInbound.id);
+        } catch {
+          HttpUtil._handleMsg(new Msg(false, t('somethingWentWrong')));
+          return;
+        }
+        if (superseded()) return;
+      }
       const genInput = {
         inbound: withHostEndpoints(
-          inboundFromDb(projected),
+          baseInbound,
           dbInbound.id,
           hosts,
           hostOverride,
           fallbackHostname,
         ),
-        remark: projected.remark,
+        remark: dbInbound.remark,
         hostOverride,
         fallbackHostname,
+        peerEndpoints,
       };
-      const content = genInboundLinks(genInput);
-      const tabs: TextModalTab[] | undefined = projected.isWireguard
-        ? [
-            { key: 'config', label: t('pages.clients.config'), content },
-            {
-              key: 'links',
-              label: t('pages.clients.tabLinks'),
-              content: genWireguardLinks(genInput),
-            },
-          ]
-        : projected.protocol === Protocols.AMNEZIAWG
-          ? [
-              { key: 'config', label: t('pages.clients.config'), content },
-              {
-                key: 'links',
-                label: t('pages.clients.tabLinks'),
-                content: genAmneziaWGLinks(genInput),
-              },
-            ]
-          : undefined;
-      openText({
-        title: t('pages.inbounds.exportLinksTitle'),
-        content,
-        fileName: projected.remark || 'inbound',
-        tabs,
-      });
+      const content = isAmneziaWG ? genAmneziaWGConfigs(genInput) : genWireguardConfigs(genInput);
+      const tabs: TextModalTab[] = [
+        { key: 'config', label: t('pages.clients.config'), content },
+        {
+          key: 'links',
+          label: t('pages.clients.tabLinks'),
+          content: isAmneziaWG ? genAmneziaWGLinks(genInput) : genWireguardLinks(genInput),
+        },
+      ];
+      openText({ title, content, fileName, tabs });
     },
-    [checkFallback, hostOverrideFor, hosts, subSettings.publicHost, openText, t],
+    [hostOverrideFor, hosts, subSettings.publicHost, openText, t],
   );
 
   const exportInboundClipboard = useCallback(
@@ -397,7 +427,7 @@ export default function InboundsPage() {
       const subLinks: string[] = [];
       for (const c of clients) {
         if (c.subId && subSettings.subURI) {
-          subLinks.push(subSettings.subURI + c.subId);
+          subLinks.push(subscriptionUrl(subSettings.subURI, c.subId));
         }
       }
       openText({
@@ -419,26 +449,47 @@ export default function InboundsPage() {
     });
   }, [openText, t]);
 
+  const exportingAllSubs = useRef(false);
   const exportAllSubs = useCallback(async () => {
-    const hydrated = await Promise.all(
-      dbInbounds.map((ib) => hydrateInbound(ib.id).then((r) => r ?? ib)),
-    );
-    const out: string[] = [];
-    for (const ib of hydrated) {
-      const settings = coerceInboundJsonField(ib.settings) as { clients?: { subId?: string }[] };
-      const clients = settings.clients || [];
-      for (const c of clients) {
-        if (c.subId && subSettings.subURI) {
-          out.push(subSettings.subURI + c.subId);
+    if (exportingAllSubs.current) return;
+    exportingAllSubs.current = true;
+    try {
+      const links = new Set<string>();
+      for (let start = 0; start < dbInbounds.length; start += subscriptionExportBatchSize) {
+        const batch = dbInbounds.slice(start, start + subscriptionExportBatchSize);
+        const details = await Promise.allSettled(
+          batch.map((row) => fetchInboundDetail(row.id, { silent: true })),
+        );
+        for (const [index, result] of details.entries()) {
+          if (result.status === 'rejected') {
+            const row = batch[index];
+            const reason = result.reason instanceof Error && result.reason.message;
+            messageApi.error(
+              [
+                t('pages.inbounds.exportAllSubsTitle'),
+                row?.remark || '#' + row?.id,
+                reason || t('somethingWentWrong'),
+              ].join(' - '),
+            );
+            return;
+          }
+          const { clients } = coerceInboundJsonField(result.value.settings);
+          if (!Array.isArray(clients)) continue;
+          for (const client of clients) {
+            if (typeof client?.subId === 'string' && client.subId && subSettings.subURI)
+              links.add(subscriptionUrl(subSettings.subURI, client.subId));
+          }
         }
       }
+      openText({
+        title: t('pages.inbounds.exportAllSubsTitle'),
+        content: [...links].join('\r\n'),
+        fileName: t('pages.inbounds.exportAllSubsFileName'),
+      });
+    } finally {
+      exportingAllSubs.current = false;
     }
-    openText({
-      title: t('pages.inbounds.exportAllSubsTitle'),
-      content: [...new Set(out)].join('\r\n'),
-      fileName: t('pages.inbounds.exportAllSubsFileName'),
-    });
-  }, [dbInbounds, hydrateInbound, subSettings, openText, t]);
+  }, [dbInbounds, subSettings.subURI, openText, messageApi, t]);
 
   const importInbound = useCallback(() => {
     openPrompt({
@@ -458,7 +509,10 @@ export default function InboundsPage() {
     });
   }, [openPrompt, refresh, t]);
 
+  // An inbound still loading for one action must not open its dialog over that of a later click.
+  const rowRequest = useRef(0);
   const onAddInbound = useCallback(() => {
+    rowRequest.current += 1;
     setFormMode('add');
     setFormDbInbound(null);
     setFormOpen(true);
@@ -479,18 +533,19 @@ export default function InboundsPage() {
         okType: 'danger',
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(`/panel/api/inbounds/del/${dbInbound.id}`);
           if (msg?.success) await refresh();
         },
       });
     },
-    [modal, refresh, t],
+    [isCurrentView, modal, refresh, t],
   );
 
   const confirmBulkDelete = useCallback(
     (ids: number[]) =>
       new Promise<boolean>((resolve) => {
-        if (ids.length === 0) {
+        if (!isCurrentView() || ids.length === 0) {
           resolve(false);
           return;
         }
@@ -501,6 +556,10 @@ export default function InboundsPage() {
           okType: 'danger',
           cancelText: t('cancel'),
           onOk: async () => {
+            if (!isCurrentView()) {
+              resolve(false);
+              return;
+            }
             const msg = await HttpUtil.post(
               '/panel/api/inbounds/bulkDel',
               { ids },
@@ -528,7 +587,7 @@ export default function InboundsPage() {
           onCancel: () => resolve(false),
         });
       }),
-    [modal, refresh, t, messageApi],
+    [isCurrentView, modal, refresh, t, messageApi],
   );
 
   const confirmResetTraffic = useCallback(
@@ -539,17 +598,19 @@ export default function InboundsPage() {
         okText: t('reset'),
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(`/panel/api/inbounds/${dbInbound.id}/resetTraffic`);
           if (msg?.success) await refresh();
         },
       });
     },
-    [modal, refresh, t],
+    [isCurrentView, modal, refresh, t],
   );
 
   const confirmDelAllClients = useCallback(
     (dbInbound: DBInbound) => {
-      const count = clientCount[dbInbound.id]?.clients || 0;
+      const count = clientCount[dbInbound.id]?.clients;
+      if (count === undefined || count === 0) return;
       modal.confirm({
         title: t('pages.inbounds.delAllClientsConfirmTitle', { remark: dbInbound.remark, count }),
         content: t('pages.inbounds.delAllClientsConfirmContent'),
@@ -557,12 +618,13 @@ export default function InboundsPage() {
         okType: 'danger',
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(`/panel/api/inbounds/${dbInbound.id}/delAllClients`);
           if (msg?.success) await refresh();
         },
       });
     },
-    [modal, refresh, t, clientCount],
+    [isCurrentView, modal, refresh, t, clientCount],
   );
 
   const confirmClone = useCallback(
@@ -583,6 +645,7 @@ export default function InboundsPage() {
         okText: t('pages.inbounds.clone'),
         cancelText: t('cancel'),
         onOk: async () => {
+          if (!isCurrentView()) return;
           const msg = await HttpUtil.post(
             '/panel/api/inbounds/add',
             buildClonePayload(dbInbound, RandomUtil.randomInteger(10000, 60000), null),
@@ -591,7 +654,7 @@ export default function InboundsPage() {
         },
       });
     },
-    [modal, nodesList, refresh, t],
+    [isCurrentView, modal, nodesList, refresh, t],
   );
 
   const onGeneralAction = useCallback(
@@ -604,7 +667,8 @@ export default function InboundsPage() {
           exportAllLinks();
           break;
         case 'subs':
-          exportAllSubs();
+          if (defaultsReady) void exportAllSubs();
+          else messageApi.warning(defaultsError || t('loading'));
           break;
         case 'resetInbounds':
           modal.confirm({
@@ -617,44 +681,85 @@ export default function InboundsPage() {
             },
           });
           break;
-        default:
-          messageApi.info(`General action "${key}" — coming in a later 5f subphase`);
       }
     },
-    [modal, importInbound, exportAllLinks, exportAllSubs, refresh, messageApi, t],
+    [
+      modal,
+      importInbound,
+      exportAllLinks,
+      exportAllSubs,
+      defaultsReady,
+      defaultsError,
+      refresh,
+      messageApi,
+      t,
+    ],
   );
 
   const onRowAction = useCallback(
     async ({ key, dbInbound }: { key: RowAction; dbInbound: DBInbound }) => {
-      // Actions that touch per-client secrets (uuid, password, flow, ...) need
-      // the full payload that the slim list view does not ship. Hydrate first
-      // and then operate on the rehydrated record.
+      if (!isCurrentView()) return;
+      // The backend renders a non-tunnel export from the inbound id alone.
+      const backendExport =
+        key === 'export' && !dbInbound.isWireguard && dbInbound.protocol !== Protocols.AMNEZIAWG;
+      const needsHosts = (key === 'export' && !backendExport) || key === 'showInfo';
+      const needsNodes =
+        (needsHosts && dbInbound.nodeId != null) ||
+        (key === 'clone' && NODE_ELIGIBLE_PROTOCOLS[dbInbound.protocol]) ||
+        key === 'move';
+      if ((needsHosts || key === 'subs') && !defaultsReady) {
+        messageApi.warning(defaultsError || t('loading'));
+        return;
+      }
+      if ((needsHosts && !hostsReady) || (needsNodes && !nodesReady)) {
+        messageApi.warning(
+          (needsHosts && hostsError) || (needsNodes && nodesError) || t('loading'),
+        );
+        return;
+      }
       const hydratingKeys: RowAction[] = [
         'edit',
-        'showInfo',
         'export',
         'subs',
         'clipboard',
         'clone',
         'attachClients',
-        'addToGroup',
+        'detachClients',
       ];
       let target = dbInbound;
-      if (hydratingKeys.includes(key)) {
+      const request = ++rowRequest.current;
+      const superseded = () => request !== rowRequest.current || !isCurrentView();
+      if (hydratingKeys.includes(key) && !backendExport) {
         const hydrated = await hydrateInbound(dbInbound.id);
-        if (hydrated) target = hydrated;
+        if (!hydrated) return;
+        target = hydrated;
       }
+      let master: DBInbound | null = null;
+      if (key === 'showInfo') {
+        try {
+          master = await resolveFallbackMaster(target);
+        } catch {
+          messageApi.error(t('somethingWentWrong'));
+          return;
+        }
+      }
+      if (superseded()) return;
       switch (key) {
         case 'edit':
           openEdit(target);
           break;
         case 'showInfo':
-          setInfoDbInbound(checkFallback(target));
-          setInfoClientIndex(findClientIndex(target, null));
-          setInfoOpen(true);
+          if (summaryMode) loadLastOnline();
+          setInfoTarget({
+            inbound: target,
+            projectInbound: (detail) => {
+              detail.fallbackParent = target.fallbackParent;
+              return master ? projectChildThroughMaster(detail, master) : detail;
+            },
+          });
           break;
         case 'export':
-          exportInboundLinks(target);
+          await exportInboundLinks(target, superseded);
           break;
         case 'subs':
           exportInboundSubs(target);
@@ -684,21 +789,32 @@ export default function InboundsPage() {
           setDetachOpen(true);
           break;
         case 'addToGroup':
-          setGroupSource(target);
+          setGroupSourceID(target.id);
           setGroupOpen(true);
           break;
         case 'clone':
           confirmClone(target);
           break;
-        default:
-          messageApi.info(`Action "${key}" — coming in a later 5f subphase`);
+        case 'move':
+          setMoveTarget(target);
+          break;
       }
     },
     [
+      isCurrentView,
       hydrateInbound,
+      resolveFallbackMaster,
+      projectChildThroughMaster,
+      loadLastOnline,
+      defaultsReady,
+      defaultsError,
+      hostsReady,
+      hostsError,
+      nodesReady,
+      nodesError,
+      summaryMode,
+      t,
       openEdit,
-      checkFallback,
-      findClientIndex,
       exportInboundLinks,
       exportInboundSubs,
       exportInboundClipboard,
@@ -721,32 +837,50 @@ export default function InboundsPage() {
           <Layout.Content id="content-layout" className="content-area">
             <Spin
               aria-live="off"
-              spinning={!fetched || !hostsFetched}
+              spinning={tableState === 'loading'}
               delay={200}
               description={t('loading')}
               size="large"
             >
-              {!fetched || !hostsFetched ? (
+              {tableState === 'loading' ? (
                 <div className="loading-spacer" />
-              ) : fetchError || hostsError ? (
+              ) : tableState === 'error' ? (
                 <Result
                   status="error"
                   title={t('somethingWentWrong')}
-                  subTitle={fetchError || hostsError}
+                  subTitle={fetchError}
                   extra={
-                    <Button
-                      type="primary"
-                      onClick={() => {
-                        void refresh();
-                        void refetchHosts();
-                      }}
-                    >
+                    <Button type="primary" onClick={() => void retryList({ cancelRefetch: false })}>
                       {t('refresh')}
                     </Button>
                   }
                 />
               ) : (
                 <Row gutter={[isMobile ? 8 : 16, 12]}>
+                  {[
+                    { label: t('menu.inbounds'), error: refreshError, retry: retryList },
+                    { label: t('menu.settings'), error: defaultsError, retry: retryDefaults },
+                    { label: t('menu.hosts'), error: hostsError, retry: refetchHosts },
+                    { label: t('menu.nodes'), error: nodesError, retry: refetchNodes },
+                  ].map(({ label, error, retry }) =>
+                    error ? (
+                      <Col key={label} span={24}>
+                        <Alert
+                          type="warning"
+                          showIcon
+                          title={label + ': ' + error}
+                          action={
+                            <Button
+                              size="small"
+                              onClick={() => void retry({ cancelRefetch: false })}
+                            >
+                              {t('refresh')}
+                            </Button>
+                          }
+                        />
+                      </Col>
+                    ) : null,
+                  )}
                   <Col span={24}>
                     <Card size="small" hoverable className="summary-card">
                       <Row gutter={[16, 12]}>
@@ -756,11 +890,15 @@ export default function InboundsPage() {
                             value={0}
                             formatter={() => (
                               <span>
-                                <ArrowUpOutlined aria-hidden />{' '}
-                                {SizeFormatter.sizeFormat(totals.up)}
+                                <span className="nowrap">
+                                  <ArrowUpOutlined aria-hidden />{' '}
+                                  {SizeFormatter.sizeFormat(totals.up)}
+                                </span>
                                 {' / '}
-                                <ArrowDownOutlined aria-hidden />{' '}
-                                {SizeFormatter.sizeFormat(totals.down)}
+                                <span className="nowrap">
+                                  <ArrowDownOutlined aria-hidden />{' '}
+                                  {SizeFormatter.sizeFormat(totals.down)}
+                                </span>
                               </span>
                             )}
                           />
@@ -783,12 +921,40 @@ export default function InboundsPage() {
                     </Card>
                   </Col>
 
-                  <Col span={24}>
+                  {(onlineAttributionError || retryingOnlineAttribution) && (
+                    <Col span={24}>
+                      <Alert
+                        type="warning"
+                        title={`${t('online')} · ${t('somethingWentWrong')}`}
+                        action={
+                          <Button
+                            size="small"
+                            loading={retryingOnlineAttribution}
+                            onClick={() => void retryOnlineAttribution()}
+                          >
+                            {t('refresh')}
+                          </Button>
+                        }
+                        showIcon
+                      />
+                    </Col>
+                  )}
+
+                  {clientCountsPending && (
+                    <Col span={24}>
+                      <div role="status">
+                        <Spin size="small" /> {t('clients')} · {t('loading')}
+                      </div>
+                    </Col>
+                  )}
+
+                  <HeldInboundsNotice />
+
+                  <Col span={24} aria-busy={clientCountsPending}>
                     <InboundList
                       dbInbounds={dbInbounds}
                       clientCount={clientCount}
-                      onlineClients={onlineClients}
-                      lastOnlineMap={lastOnlineMap}
+                      clientCountsPending={clientCountsPending}
                       inboundSpeed={inboundSpeed}
                       expireDiff={expireDiff}
                       trafficDiff={trafficDiff}
@@ -817,29 +983,33 @@ export default function InboundsPage() {
             open={formOpen}
             onClose={() => setFormOpen(false)}
             onSaved={refresh}
+            isCurrentView={isCurrentView}
             mode={formMode}
             dbInbound={formDbInbound}
             dbInbounds={dbInbounds}
             availableNodes={nodesList}
-            availableNodesFetched={nodesFetched}
+            availableNodesFetched={nodesReady}
           />
         </LazyMount>
-        <LazyMount when={infoOpen}>
-          <InboundInfoModal
-            open={infoOpen}
-            onClose={() => setInfoOpen(false)}
-            dbInbound={infoDbInbound}
-            clientIndex={infoClientIndex}
-            expireDiff={expireDiff}
-            trafficDiff={trafficDiff}
-            ipLimitEnable={ipLimitEnable}
-            tgBotEnable={tgBotEnable}
-            subSettings={subSettings}
-            hosts={hosts}
-            lastOnlineMap={lastOnlineMap}
-            nodeAddress={infoNodeAddress}
-          />
-        </LazyMount>
+        {infoTarget && (
+          <LazyMount when>
+            <InboundInfoModal
+              open
+              onClose={() => setInfoTarget(null)}
+              key={infoTarget.inbound.id}
+              inboundID={infoTarget.inbound.id}
+              projectInbound={infoTarget.projectInbound}
+              expireDiff={expireDiff}
+              trafficDiff={trafficDiff}
+              ipLimitEnable={ipLimitEnable}
+              tgBotEnable={tgBotEnable}
+              subSettings={subSettings}
+              hosts={hosts}
+              lastOnlineMap={lastOnlineMap}
+              nodeAddress={infoNodeAddress}
+            />
+          </LazyMount>
+        )}
         <LazyMount when={attachOpen}>
           <AttachClientsModal
             open={attachOpen}
@@ -865,14 +1035,17 @@ export default function InboundsPage() {
             source={detachSource}
           />
         </LazyMount>
-        <LazyMount when={groupOpen}>
-          <AddClientsToGroupModal
-            open={groupOpen}
-            onClose={() => setGroupOpen(false)}
-            onAdded={refresh}
-            source={groupSource}
-          />
-        </LazyMount>
+        {groupSourceID !== null && (
+          <LazyMount when={groupOpen}>
+            <AddClientsToGroupModal
+              open={groupOpen}
+              onClose={() => setGroupOpen(false)}
+              onAdded={refresh}
+              inboundId={groupSourceID}
+              count={clientCount[groupSourceID]?.clients ?? 0}
+            />
+          </LazyMount>
+        )}
         <LazyMount when={cloneOpen}>
           <CloneInboundModal
             open={cloneOpen}
@@ -884,6 +1057,16 @@ export default function InboundsPage() {
           />
         </LazyMount>
 
+        {moveTarget && (
+          <LazyMount when>
+            <MoveInboundModal
+              record={moveTarget}
+              nodes={nodesList}
+              onMoved={refresh}
+              onClose={() => setMoveTarget(null)}
+            />
+          </LazyMount>
+        )}
         <LazyMount when={textOpen}>
           <TextModal
             open={textOpen}

@@ -27,34 +27,7 @@ const CLIENT = {
   enable: true,
 } as unknown as ClientRecord;
 
-function savedFlow(save: ReturnType<typeof vi.fn>): unknown {
-  return (save.mock.calls[0][0] as Record<string, unknown>).flow;
-}
-
 describe('ClientFormModal — Vision flow preservation', () => {
-  it('keeps xtls-rprx-vision with a stable Reality inbound', async () => {
-    const qc = makeQC();
-    const save = vi.fn().mockResolvedValue({ success: true });
-    render(
-      <ThemeProvider>
-        <QueryClientProvider client={qc}>
-          <ClientFormModal
-            open
-            mode="edit"
-            client={CLIENT}
-            inbounds={[REALITY_INBOUND]}
-            attachedIds={[4]}
-            save={save}
-            onOpenChange={() => {}}
-          />
-        </QueryClientProvider>
-      </ThemeProvider>,
-    );
-    fireEvent.click(await screen.findByRole('button', { name: /save/i }));
-    await waitFor(() => expect(save).toHaveBeenCalled());
-    expect(savedFlow(save)).toBe('xtls-rprx-vision');
-  });
-
   it('does not drop a selected Vision flow while the inbound options momentarily reload', async () => {
     const qc = makeQC();
     const save = vi.fn().mockResolvedValue({ success: true });
@@ -81,6 +54,7 @@ describe('ClientFormModal — Vision flow preservation', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /save/i }));
     await waitFor(() => expect(save).toHaveBeenCalled());
-    expect(savedFlow(save)).toBe('xtls-rprx-vision');
+    // Left out of the update, the stored flow stays; a blank one would remove it.
+    expect(save.mock.calls[0][0]).not.toHaveProperty('flow');
   });
 });

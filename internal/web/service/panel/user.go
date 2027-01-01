@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
@@ -14,6 +15,7 @@ import (
 	ldaputil "github.com/mhsanaei/3x-ui/v3/internal/util/ldap"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/totp"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/session"
 )
 
 // UserService provides business logic for user management and authentication.
@@ -50,6 +52,10 @@ func (s *UserService) HasDefaultCredential() (bool, error) {
 	return user.Username == "admin" && crypto.CheckPasswordHash(user.Password, "admin"), nil
 }
 
+// dummyCredentialHash is a bcrypt.DefaultCost hash of a discarded random
+// preimage, compared on the unknown-username path to equalize login timing.
+const dummyCredentialHash = "$2a$10$oqYgWXtZr3s8tiOjCr3YZ.DP6fA7OHxg7sVeDsy3djwDtdJI7L3wy"
+
 func (s *UserService) CheckUser(username string, password string, twoFactorCode string) (*model.User, error) {
 	db := database.GetDB()
 
@@ -60,6 +66,7 @@ func (s *UserService) CheckUser(username string, password string, twoFactorCode 
 		First(user).
 		Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		_ = crypto.CheckPasswordHash(dummyCredentialHash, password)
 		return nil, errors.New("invalid credentials")
 	} else if err != nil {
 		logger.Warning("check user err:", err)
@@ -120,6 +127,23 @@ func (s *UserService) CheckUser(username string, password string, twoFactorCode 
 	return user, nil
 }
 
+// EndLogin ends one login and every copy of its cookie. A login from before sessions had an id
+// passes "" and takes all the others with it, since nothing tells it apart from them.
+func (s *UserService) EndLogin(id string) error {
+	if id == "" {
+		return s.BumpLoginEpoch()
+	}
+	db, now := database.GetDB(), time.Now()
+	ended := &model.RevokedSession{Id: id, ExpiresAt: now.Add(session.SignedCookieLifetime).UnixMilli()}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(ended).Error; err != nil {
+		return err
+	}
+	if err := db.Where("expires_at < ?", now.UnixMilli()).Delete(&model.RevokedSession{}).Error; err != nil {
+		logger.Warning("unable to drop expired session records:", err)
+	}
+	return nil
+}
+
 func (s *UserService) BumpLoginEpoch() error {
 	db := database.GetDB()
 	return db.Model(model.User{}).
@@ -128,34 +152,46 @@ func (s *UserService) BumpLoginEpoch() error {
 		Error
 }
 
-func (s *UserService) UpdateUser(id int, username string, password string) error {
+var ErrUserEpochConflict = errors.New("user session epoch changed; please sign in again")
+
+// UpdateUserWithEpoch commits credentials and their 2FA reset only at the
+// authenticated epoch, returning the epoch created by this write.
+func (s *UserService) UpdateUserWithEpoch(id int, expectedEpoch int64, username, password string) (int64, error) {
 	if len(username) > MaxUsernameLength {
-		return fmt.Errorf("username can not be longer than %d bytes", MaxUsernameLength)
+		return 0, fmt.Errorf("username can not be longer than %d bytes", MaxUsernameLength)
+	}
+	if username == "" || password == "" {
+		return 0, errors.New("username and password must not be empty")
 	}
 	db := database.GetDB()
 	hashedPassword, err := crypto.HashPasswordAsBcrypt(password)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	twoFactorEnable, err := s.settingService.GetTwoFactorEnable()
+	nextEpoch := expectedEpoch + 1
+	err = db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(model.User{}).
+			Where("id = ? AND login_epoch = ?", id, expectedEpoch).
+			Updates(map[string]any{
+				"username":    username,
+				"password":    hashedPassword,
+				"login_epoch": nextEpoch,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrUserEpochConflict
+		}
+		return s.settingService.ResetTwoFactorOnCredentialUpdate(tx)
+	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-
-	if twoFactorEnable {
-		_ = s.settingService.SetTwoFactorEnable(false)
-		_ = s.settingService.SetTwoFactorToken("")
-	}
-
-	return db.Model(model.User{}).
-		Where("id = ?", id).
-		Updates(map[string]any{
-			"username":    username,
-			"password":    hashedPassword,
-			"login_epoch": gorm.Expr("login_epoch + 1"),
-		}).
-		Error
+	service.InvalidateSettingKey("twoFactorEnable")
+	service.InvalidateSettingKey("twoFactorToken")
+	return nextEpoch, nil
 }
 
 func (s *UserService) UpdateFirstUser(username string, password string) error {

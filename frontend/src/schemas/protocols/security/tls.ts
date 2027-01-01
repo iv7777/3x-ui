@@ -21,10 +21,22 @@ export const UtlsFingerprintSchema = z.enum([
   'randomized',
   'randomizednoalpn',
   'unsafe',
+  'hellofirefox_148',
+  'hellochrome_131',
+  'hellochrome_133',
+  'hellochrome_155',
+  'hellosafari_26_3',
 ]);
 export type UtlsFingerprint = z.infer<typeof UtlsFingerprintSchema>;
 
-export const TlsFingerprintSchema = z.union([UtlsFingerprintSchema, z.literal('')]);
+// The core takes any letter case and knows more versioned names (hellochrome_120, …) than the
+// form lists.
+export const StoredFingerprintSchema = z.preprocess(
+  (value) => (typeof value === 'string' ? value.toLowerCase() : value),
+  z.union([UtlsFingerprintSchema, z.string().regex(/^hello[a-z0-9_]+$/)]),
+);
+
+export const TlsFingerprintSchema = z.union([StoredFingerprintSchema, z.literal('')]);
 export type TlsFingerprint = z.infer<typeof TlsFingerprintSchema>;
 
 export const AlpnSchema = z.enum(['h3', 'h2', 'http/1.1']);
@@ -78,6 +90,20 @@ export function tlsCertUsesFiles(cert: {
   return !!cert.certificateFile || !!cert.keyFile || !hasInline;
 }
 
+// xray-core hex-decodes each comma-separated pin (OpenSSL colons allowed) into a 32-byte
+// SHA-256 and refuses the whole config otherwise (infra/conf/transport_security.go).
+export function isCertPinList(value: string): boolean {
+  return value
+    .split(',')
+    .map((pin) => pin.trim().replaceAll(':', ''))
+    .every((pin) => pin === '' || /^[0-9a-f]{64}$/i.test(pin));
+}
+
+export const CertPinListSchema = z
+  .string()
+  .default('')
+  .refine(isCertPinList, 'pages.xray.outboundForm.pinnedSha256Invalid');
+
 export const TlsClientSettingsSchema = z.object({
   // '' = None. Hysteria rejects uTLS fingerprints, and a chrome default
   // silently flipped the form's None back to chrome on every save.
@@ -103,13 +129,15 @@ export const TlsStreamSettingsSchema = z.object({
   disableSystemRoot: z.boolean().default(false),
   enableSessionResumption: z.boolean().default(false),
   certificates: z.array(TlsCertSchema).default([]),
-  alpn: z.array(AlpnSchema).default(['h2', 'http/1.1']),
+  // Empty leaves the choice to the core, which offers h3 for Hysteria and MASQUE and h2 elsewhere.
+  alpn: z.array(AlpnSchema).default([]),
   echServerKeys: z.string().default(''),
   // Server-side TLS fields (xray-core TLSConfig top-level): survive the
   // panel-only `settings` strip and reach the runtime config. Optional so
   // existing inbounds round-trip unchanged.
   curvePreferences: z.array(z.string()).optional(),
   masterKeyLog: z.string().optional(),
+  useSystemCA: z.boolean().optional(),
   echSockopt: SockoptStreamSettingsSchema.optional(),
   settings: TlsClientSettingsSchema.default({
     fingerprint: '',

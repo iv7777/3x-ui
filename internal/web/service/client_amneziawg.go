@@ -7,13 +7,10 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
-	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
 )
 
-// defaultAmneziaWGSubnetBases resolves the /CIDR bases new peer addresses are
-// allocated from, out of the inbound's own configured server subnet(s) —
-// unlike WireGuard, which always falls back to a fixed 10.0.0.0/24. v6Base is
-// "" when the server doesn't have IPv6 enabled.
+// defaultAmneziaWGSubnetBases returns the configured subnets that peer addresses are allocated from.
+// v6Base is "" when the server has no IPv6.
 func defaultAmneziaWGSubnetBases(settingsJSON string) (v4Base, v6Base string, err error) {
 	var parsed amneziawg.InboundSettings
 	if err := json.Unmarshal([]byte(settingsJSON), &parsed); err != nil {
@@ -33,11 +30,8 @@ func defaultAmneziaWGSubnetBases(settingsJSON string) (v4Base, v6Base string, er
 	return v4Base, v6Base, nil
 }
 
-// defaultAmneziaWGClients fills in blank credentials and a free tunnel address
-// for new clients, mutating both the typed clients and the parallel raw maps
-// persisted into the settings. Existing values are never overwritten, so an
-// edit never rotates keys. Mirrors defaultWireguardClients; crossInboundUsed
-// (see otherTunnelAllowedIPs) narrows which addresses are still free.
+// defaultAmneziaWGClients gives new clients keys and a free address, in the typed clients and the raw maps.
+// Existing values are never overwritten, so an edit never rotates keys.
 func defaultAmneziaWGClients(settingsJSON string, existing, clients []model.Client, interfaceClients []any, crossInboundUsed map[string]string) error {
 	v4Base, v6Base, err := defaultAmneziaWGSubnetBases(settingsJSON)
 	if err != nil {
@@ -53,25 +47,12 @@ func defaultAmneziaWGClients(settingsJSON string, existing, clients []model.Clie
 	}
 	for i := range clients {
 		c := &clients[i]
-		if c.PrivateKey == "" && c.PublicKey == "" {
-			priv, pub, err := wgutil.GenerateWireguardKeypair()
-			if err != nil {
-				return err
-			}
-			c.PrivateKey = priv
-			c.PublicKey = pub
-		} else if c.PublicKey == "" && c.PrivateKey != "" {
-			pub, err := wgutil.PublicKeyFromPrivate(c.PrivateKey)
-			if err != nil {
-				return err
-			}
-			c.PublicKey = pub
+		if err := defaultTunnelPeerKeypair(c); err != nil {
+			return err
 		}
 		if len(c.AllowedIPs) == 0 {
-			// allowWidening=false: unlike WireGuard's Xray-native inbound,
-			// AmneziaWG's kernel interface Address is exactly the configured
-			// subnet, so an address allocated outside it would be silently
-			// unroutable. Exhaustion here must fail loudly instead.
+			// No widening: the kernel interface address is exactly the configured subnet, so an address outside it
+			// would be silently unroutable. Exhaustion must fail instead.
 			addr, err := allocateWireguardAddress(used, v4Base, false)
 			if err != nil {
 				return err

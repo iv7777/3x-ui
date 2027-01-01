@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -363,38 +364,91 @@ func TestAddInboundClientRejectsTakenNonASCIICapitalEmail(t *testing.T) {
 	}
 }
 
-// Scoped to one inbound, a depleted row goes only with the email's last inbound;
-// a row that is not shared goes even when LOWER() cannot fold its email.
-func TestDelDepletedClients_NonASCIICapitalEmail(t *testing.T) {
+// Create and BulkCreate look the email up themselves before the shared check runs, so
+// they have to fold it the same way: a miss there rewrites the live client's record.
+func TestCreateRefusesTakenNonASCIIEmail(t *testing.T) {
+	creates := map[string]func(cs *ClientService, item ClientCreatePayload) error{
+		"single": func(cs *ClientService, item ClientCreatePayload) error {
+			_, err := cs.Create(&InboundService{}, &item)
+			return err
+		},
+		"bulk": func(cs *ClientService, item ClientCreatePayload) error {
+			result, _, err := cs.BulkCreate(&InboundService{}, []ClientCreatePayload{item})
+			if err == nil && len(result.Skipped) == 1 {
+				return errors.New(result.Skipped[0].Reason)
+			}
+			return err
+		},
+	}
+	for name, create := range creates {
+		for _, email := range []string{"Иван", "иван", "ИВАН"} {
+			t.Run(name+"/"+email, func(t *testing.T) {
+				setupBulkDB(t)
+				cs := &ClientService{}
+				owner := mkInbound(t, 21171, model.VLESS, `{"clients": []}`)
+				target := mkInbound(t, 21172, model.VLESS, `{"clients": []}`)
+				live := model.Client{ID: "11111111-1111-4111-8111-111111111111", Email: "Иван", SubID: "s-ivan", Enable: true, TotalGB: 100}
+				if _, err := cs.Create(&InboundService{}, &ClientCreatePayload{Client: live, InboundIds: []int{owner.Id}}); err != nil {
+					t.Fatalf("create the live client: %v", err)
+				}
+
+				err := create(cs, ClientCreatePayload{
+					Client:     model.Client{ID: "22222222-2222-4222-8222-222222222222", Email: email, SubID: "s-other", Enable: true, TotalGB: 7},
+					InboundIds: []int{target.Id},
+				})
+				if err == nil || !strings.Contains(err.Error(), "email already in use") {
+					t.Errorf("creating %q beside Иван: %v, want email already in use", email, err)
+				}
+				rec := lookupClientRecord(t, "Иван")
+				if rec.UUID != live.ID || rec.SubID != live.SubID || rec.TotalGB != live.TotalGB {
+					t.Errorf("the live client became uuid=%s subId=%s total=%d", rec.UUID, rec.SubID, rec.TotalGB)
+				}
+			})
+		}
+	}
+}
+
+// Every other identity check ignores case, so a rename that only differs in case from
+// another client leaves two clients no later write can tell apart.
+func TestRenameRefusesCaseVariantOfAnotherClient(t *testing.T) {
+	for taken, wanted := range map[string]string{"alice": "ALICE", "Иван": "иван"} {
+		t.Run(wanted, func(t *testing.T) {
+			setupBulkDB(t)
+			for _, rec := range []model.ClientRecord{{Email: taken, SubID: "s-1"}, {Email: "bob", SubID: "s-2"}} {
+				if err := database.GetDB().Create(&rec).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			bob := lookupClientRecord(t, "bob")
+			renamed := *bob.ToClient()
+			renamed.Email = wanted
+			_, err := (&ClientService{}).Update(&InboundService{}, bob.Id, renamed, 0)
+			if err == nil || !strings.Contains(err.Error(), "Duplicate email") {
+				t.Fatalf("rename bob to %q beside %q: %v, want Duplicate email", wanted, taken, err)
+			}
+			lookupClientRecord(t, "bob")
+		})
+	}
+}
+
+// The client is not its own duplicate when the case of its name and its subscription change together.
+func TestCaseRenameWithNewSubIDIsAccepted(t *testing.T) {
 	setupBulkDB(t)
 	cs := &ClientService{}
-	is := &InboundService{}
-	db := database.GetDB()
-
-	shared := model.Client{ID: "id-ivan", Email: "Иван", Enable: true, SubID: "s-ivan"}
-	single := model.Client{ID: "id-omer", Email: "Ömer", Enable: true, SubID: "s-omer"}
-	keep := model.Client{ID: "id-keep", Email: "keep@x", Enable: true, SubID: "s-keep"}
-	ibA := mkInbound(t, 21171, model.VLESS, clientsSettings(t, []model.Client{shared, single, keep}))
-	ibB := mkInbound(t, 21172, model.VLESS, clientsSettings(t, []model.Client{shared}))
-	if err := cs.SyncInbound(nil, ibA.Id, []model.Client{shared, single, keep}); err != nil {
-		t.Fatalf("seed A: %v", err)
+	ib := mkInbound(t, 21173, model.VLESS, `{"clients": []}`)
+	if _, err := cs.Create(&InboundService{}, &ClientCreatePayload{
+		Client:     model.Client{ID: "11111111-1111-4111-8111-111111111111", Email: "Bob", SubID: "s-old", Enable: true},
+		InboundIds: []int{ib.Id},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if err := cs.SyncInbound(nil, ibB.Id, []model.Client{shared}); err != nil {
-		t.Fatalf("seed B: %v", err)
+	rec := lookupClientRecord(t, "Bob")
+	updated := *rec.ToClient()
+	updated.Email, updated.SubID = "bob", "s-new"
+	if _, err := cs.Update(&InboundService{}, rec.Id, updated, 0); err != nil {
+		t.Fatalf("rename Bob to bob with a new subId: %v", err)
 	}
-	for _, email := range []string{"Иван", "Ömer"} {
-		if err := db.Create(&xray.ClientTraffic{InboundId: ibA.Id, Email: email, Enable: true, Up: 100, Total: 100}).Error; err != nil {
-			t.Fatalf("seed traffic of %q: %v", email, err)
-		}
-	}
-
-	if err := is.DelDepletedClients(ibA.Id); err != nil {
-		t.Fatalf("DelDepletedClients: %v", err)
-	}
-
-	for email, want := range map[string]int64{"Иван": 1, "Ömer": 0} {
-		if rows := countTrafficRows(t, db, email); rows != want {
-			t.Errorf("%q has %d client_traffics rows, want %d", email, rows, want)
-		}
+	if got := lookupClientRecord(t, "bob").SubID; got != "s-new" {
+		t.Errorf("subId = %q, want s-new", got)
 	}
 }

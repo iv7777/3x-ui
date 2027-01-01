@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
@@ -11,11 +12,18 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 )
 
-func setupBulkDB(t *testing.T) {
+func setupBulkDB(t testing.TB) {
 	t.Helper()
 	dbDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
 	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+}
+
+// vlessClientsSettings is clientsSettings with the "decryption" xray-core insists on, for a
+// VLESS inbound that goes through the save path.
+func vlessClientsSettings(t testing.TB, clients []model.Client) string {
+	t.Helper()
+	return strings.Replace(clientsSettings(t, clients), "{", `{"decryption": "none",`, 1)
 }
 
 func clientsSettings(t testing.TB, clients []model.Client) string {

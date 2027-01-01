@@ -36,16 +36,23 @@ import {
   removeBalancerLoopbackIfOrphaned,
   propagateBalancerTagRename,
 } from './balancer-loopback';
-import { planBalancerDeletion, applyBalancerDeletion } from '../reference-cleanup';
+import { applyBalancerDeletion, emptyImpact, planBalancerDeletion } from '../reference-cleanup';
 import DeletionImpactList from '../DeletionImpactList';
+import {
+  resolveOutboundAvailability,
+  type ExternalOutbounds,
+} from '@/lib/xray/outbound-availability';
+import { outboundTagOptions } from '@/lib/xray/outbound-tag-options';
 import ObservatorySettingsTab from './ObservatorySettingsTab';
 import { catTabLabel } from '@/pages/settings/catTabLabel';
+import { useMasterRules } from '@/api/queries/useMasterRouting';
 import { HttpUtil } from '@/utils';
 import type { XraySettingsValue, SetTemplate } from '@/hooks/useXraySetting';
-import type {
-  BalancerObject,
-  BalancerStrategySettings,
-  BalancerStrategyType,
+import {
+  normalizeStrategyType,
+  type BalancerObject,
+  type BalancerStrategySettings,
+  type BalancerStrategyType,
 } from '@/schemas/routing';
 
 // Live state of one balancer inside the running core, as reported by the
@@ -61,6 +68,7 @@ interface BalancersTabProps {
   templateSettings: XraySettingsValue | null;
   setTemplateSettings: SetTemplate;
   clientReverseTags: string[];
+  externalOutbounds?: ExternalOutbounds;
   subscriptionOutboundTags?: string[];
   isMobile: boolean;
 }
@@ -88,6 +96,7 @@ export default function BalancersTab({
   templateSettings,
   setTemplateSettings,
   clientReverseTags,
+  externalOutbounds,
   subscriptionOutboundTags,
   isMobile,
 }: BalancersTabProps) {
@@ -108,7 +117,7 @@ export default function BalancersTab({
     return list.map((b, idx) => ({
       key: idx,
       tag: b.tag || '',
-      strategy: (b.strategy?.type ?? 'random') as BalancerStrategyType,
+      strategy: normalizeStrategyType(b.strategy?.type ?? '') as BalancerStrategyType,
       selector: b.selector || [],
       fallbackTag: b.fallbackTag || '',
       displayFallbackTag: resolveLoopbackFallback(templateSettings!, b.fallbackTag || ''),
@@ -130,6 +139,13 @@ export default function BalancersTab({
     return [...tags];
   }, [templateSettings?.outbounds, clientReverseTags, subscriptionOutboundTags]);
 
+  const availability = useMemo(
+    () => resolveOutboundAvailability(templateSettings, externalOutbounds),
+    [templateSettings, externalOutbounds],
+  );
+
+  const masterRules = useMasterRules();
+
   const otherTags = useMemo(() => {
     if (editingIndex == null) return rows.map((b) => b.tag).filter(Boolean);
     return rows
@@ -143,8 +159,8 @@ export default function BalancersTab({
   }, [otherTags]);
 
   const overrideOptions: Array<{ value: string; label: React.ReactNode }> = useMemo(() => {
-    return outboundTags.map((tag) => ({ value: tag, label: tag }));
-  }, [outboundTags]);
+    return outboundTagOptions(outboundTags, availability.outbounds, t('disabled'));
+  }, [outboundTags, availability, t]);
 
   const mutate = useCallback(
     (mutator: (next: XraySettingsValue) => void) => {
@@ -292,8 +308,8 @@ export default function BalancersTab({
       return;
     }
     const impact = templateSettings
-      ? planBalancerDeletion(templateSettings, idx)
-      : { rules: [], balancers: [], observatory: false, burst: false };
+      ? planBalancerDeletion(templateSettings, idx, masterRules)
+      : emptyImpact();
     modal.confirm({
       title: `${t('delete')} ${t('pages.xray.Balancers')} #${idx + 1}?`,
       content: <DeletionImpactList impact={impact} />,
@@ -547,6 +563,7 @@ export default function BalancersTab({
         open={modalOpen}
         balancer={editingBalancer}
         outboundTags={outboundTags}
+        availability={availability}
         balancerTags={balancerTags}
         balancers={balancerObjects}
         templateSettings={templateSettings}

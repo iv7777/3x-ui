@@ -1,3 +1,5 @@
+import { subscriptionUrl } from '@/lib/clients/subscription-url';
+import { useClientWireguardDevices } from '@/hooks/useClientWireguardDevices';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
@@ -9,21 +11,17 @@ import { HappLinkResultSchema } from '@/generated/zod';
 import { isPostQuantumLink } from '@/lib/xray/inbound-link';
 import { LinkTags, linkMetaText, parseLinkParts } from '@/lib/xray/link-label';
 import { QrPanel } from '@/pages/inbounds/qr';
+import { fitsInQrCode } from '@/pages/inbounds/qr/capacity';
 import type { ClientRecord, InboundOption } from '@/hooks/useClients';
 import { formatTunnelConfigMeta } from '@/lib/inbounds/label';
 import {
-  buildWireguardClientConfig,
+  buildWireguardDeviceConfigs,
   findWireguardInbounds,
   isWireguardClient,
 } from './wireguardConfig';
-import {
-  buildAmneziaWGClientConfig,
-  findAmneziaWGInbounds,
-  isAmneziaWGClient,
-} from './amneziawgConfig';
-import { buildTuicClientConfig, findTuicInbound, isTuicClient } from './tuicConfig';
-import { tunnelConfigEndpoints, tunnelEndpointLabel } from './tunnelEndpoints';
-import type { HostRecord } from '@/schemas/api/host';
+import { buildAmneziaWGConfigs } from './amneziawgConfig';
+import { buildTuicConfigs } from './tuicConfig';
+import type { TunnelEndpoints, TunnelPeers } from '@/schemas/client';
 
 interface SubSettings {
   enable: boolean;
@@ -40,11 +38,10 @@ interface ClientQrModalProps {
   inboundsById: Record<number, InboundOption>;
   tunnelAllowedIPs?: Record<number, string>;
   subSettings?: SubSettings;
-  hosts?: HostRecord[];
+  tunnelEndpoints?: TunnelEndpoints;
+  tunnelPeers?: TunnelPeers;
   onOpenChange: (open: boolean) => void;
 }
-
-const NO_HOSTS: HostRecord[] = [];
 
 interface ApiMsg<T = unknown> {
   success?: boolean;
@@ -56,9 +53,6 @@ type HappError = 'too_long' | 'unavailable' | null;
 
 const HAPP_CRYPT5_PREFIX = 'happ://crypt5/';
 const HAPP_SETTINGS_PATH = '/settings?subscriptionTab=happ#subscription';
-// QrPanel encodes at error level L; QR version 40 holds 2953 UTF-8 bytes at that level.
-const HAPP_QR_MAX_BYTES = 2953;
-const UTF8_ENCODER = new TextEncoder();
 
 function hasHappForbiddenCharacter(link: string) {
   return Array.from(link).some((character) => {
@@ -73,10 +67,6 @@ function isValidHappCrypt5Link(link: string) {
     link.length > HAPP_CRYPT5_PREFIX.length &&
     !hasHappForbiddenCharacter(link)
   );
-}
-
-function canRenderHappQr(link: string) {
-  return UTF8_ENCODER.encode(link).byteLength <= HAPP_QR_MAX_BYTES;
 }
 
 interface SubscriptionQrPresentationProps {
@@ -105,7 +95,7 @@ function SubscriptionQrPresentation({
   onOpenHappSettings,
 }: SubscriptionQrPresentationProps) {
   const { t } = useTranslation();
-  const showHappQr = canRenderHappQr(happLink);
+  const showHappQr = fitsInQrCode(happLink);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -120,7 +110,7 @@ function SubscriptionQrPresentation({
                 {!happLinkEnabled ? (
                   <LockOutlined aria-label={t('pages.clients.happLinkDisabledHint')} />
                 ) : null}
-                <span>{t('pages.clients.happLinkOptionLabel')}</span>
+                <bdi>{t('pages.clients.happLinkOptionLabel')}</bdi>
               </span>
             ),
             value: 'happ',
@@ -217,8 +207,7 @@ const DEFAULT_SUB: SubSettings = {
 export default function ClientQrModal(props: ClientQrModalProps) {
   const subSettings = props.subSettings ?? DEFAULT_SUB;
   const subId = props.client?.subId ?? '';
-  const subLink =
-    subId && subSettings.enable && subSettings.subURI ? subSettings.subURI + subId : '';
+  const subLink = subSettings.enable ? subscriptionUrl(subSettings.subURI, subId) : '';
   const happLinkEnabled = subSettings.happLinkEnable === true;
   // A gate or source change remounts this scope to clear Happ state and retire any in-flight response.
   const scopeKey = `${props.client?.id ?? ''}\0${subId}\0${subLink}\0${happLinkEnabled ? 1 : 0}`;
@@ -232,21 +221,20 @@ function ClientQrModalContent({
   inboundsById,
   tunnelAllowedIPs,
   subSettings = DEFAULT_SUB,
-  hosts = NO_HOSTS,
+  tunnelEndpoints,
+  tunnelPeers,
   onOpenChange,
 }: ClientQrModalProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [links, setLinks] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(open && !!client?.subId);
 
   const subId = client?.subId;
   const subEnabled = !!subSettings?.enable;
-  const subLink = subId && subEnabled && subSettings?.subURI ? subSettings.subURI + subId : '';
+  const subLink = subEnabled ? subscriptionUrl(subSettings.subURI, subId) : '';
   const subJsonLink =
-    subId && subEnabled && subSettings?.subJsonEnable && subSettings?.subJsonURI
-      ? subSettings.subJsonURI + subId
-      : '';
+    subEnabled && subSettings.subJsonEnable ? subscriptionUrl(subSettings.subJsonURI, subId) : '';
   const clientId = client?.id;
   const clientSubId = subId ?? '';
   const happLinkEnabled = subSettings.happLinkEnable === true;
@@ -330,52 +318,47 @@ function ClientQrModalContent({
     () => findWireguardInbounds(client, inboundsById),
     [client, inboundsById],
   );
+  const wireguardDevices = useClientWireguardDevices(client?.email, open && wgInbounds.length > 0);
   const wgConfigs = useMemo(() => {
     if (!client || !isWireguardClient(client)) return [];
-    const host = window.location.hostname;
-    const publicHost = subSettings.publicHost ?? '';
-    return wgInbounds
-      .flatMap((ib) => {
-        const address = tunnelAllowedIPs?.[ib.id] ?? '';
-        return tunnelConfigEndpoints(ib, hosts, host, publicHost).map((ep) => ({
-          inbound: ib,
-          endpoint: tunnelEndpointLabel(ep),
-          text: buildWireguardClientConfig(client, ib, host, publicHost, address, ep),
-        }));
-      })
-      .filter((c) => !!c.text);
-  }, [client, wgInbounds, tunnelAllowedIPs, subSettings.publicHost, hosts]);
+    return buildWireguardDeviceConfigs(
+      client,
+      wgInbounds,
+      wireguardDevices.data,
+      tunnelAllowedIPs,
+      tunnelEndpoints,
+      window.location.hostname,
+      subSettings.publicHost ?? '',
+      true,
+      tunnelPeers,
+    );
+  }, [
+    client,
+    wgInbounds,
+    wireguardDevices.data,
+    tunnelAllowedIPs,
+    subSettings.publicHost,
+    tunnelEndpoints,
+    tunnelPeers,
+  ]);
 
-  const awgInbounds = useMemo(
-    () => findAmneziaWGInbounds(client, inboundsById),
-    [client, inboundsById],
+  const awgConfigs = useMemo(
+    () =>
+      buildAmneziaWGConfigs(
+        client,
+        inboundsById,
+        tunnelAllowedIPs,
+        tunnelEndpoints,
+        subSettings.publicHost,
+        tunnelPeers,
+      ),
+    [client, inboundsById, tunnelAllowedIPs, tunnelEndpoints, subSettings.publicHost, tunnelPeers],
   );
-  const awgConfigs = useMemo(() => {
-    if (!client || !isAmneziaWGClient(client)) return [];
-    const host = window.location.hostname;
-    const publicHost = subSettings.publicHost ?? '';
-    return awgInbounds
-      .flatMap((ib) => {
-        const address = tunnelAllowedIPs?.[ib.id] ?? '';
-        return tunnelConfigEndpoints(ib, hosts, host, publicHost).map((ep) => ({
-          inbound: ib,
-          endpoint: tunnelEndpointLabel(ep),
-          text: buildAmneziaWGClientConfig(client, ib, host, publicHost, address, ep),
-        }));
-      })
-      .filter((c) => !!c.text);
-  }, [client, awgInbounds, tunnelAllowedIPs, subSettings.publicHost, hosts]);
-
-  const tuicInbound = useMemo(() => findTuicInbound(client, inboundsById), [client, inboundsById]);
-  const tuicConfigs = useMemo(() => {
-    if (!client || !tuicInbound || !isTuicClient(client)) return [];
-    const host = window.location.hostname;
-    const publicHost = subSettings.publicHost ?? '';
-    return tunnelConfigEndpoints(tuicInbound, hosts, host, publicHost, 'clash').map((ep) => ({
-      endpoint: tunnelEndpointLabel(ep),
-      text: buildTuicClientConfig(client, tuicInbound, host, publicHost, ep),
-    }));
-  }, [client, tuicInbound, subSettings.publicHost, hosts]);
+  const tuicConfigs = useMemo(
+    () =>
+      buildTuicConfigs(client, inboundsById, tunnelEndpoints, subSettings.publicHost, tunnelPeers),
+    [client, inboundsById, tunnelEndpoints, subSettings.publicHost, tunnelPeers],
+  );
 
   const hasAnything =
     !!subLink ||
@@ -472,20 +455,31 @@ function ClientQrModalContent({
         ),
       });
     });
-    wgConfigs.forEach(({ inbound, endpoint, text }) => {
+    wgConfigs.forEach(({ inbound, deviceId, endpoint, text, enabled }) => {
       const meta = formatTunnelConfigMeta(inbound, client?.email, wgConfigs.length, endpoint);
       const label = (
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <Tag color="cyan" style={{ margin: 0 }}>
             {t('pages.clients.wireguardConfig')}
           </Tag>
+          {!enabled && <Tag style={{ margin: 0 }}>{t('disabled')}</Tag>}
           {meta.label && <span style={{ opacity: 0.85, fontSize: 12 }}>{meta.label}</span>}
         </span>
       );
       out.push({
-        key: `wg-config-${inbound.id}-${endpoint}`,
+        key: `wg-config-${inbound.id}-${deviceId}-${endpoint}`,
         label,
-        children: <QrPanel value={text} remark={meta.qrRemark} downloadName={meta.fileName} />,
+        children: (
+          <QrPanel
+            value={text}
+            remark={meta.qrRemark}
+            downloadName={
+              deviceId === 'primary'
+                ? meta.fileName
+                : meta.fileName.replace(/\.conf$/, `-${deviceId}.conf`)
+            }
+          />
+        ),
       });
     });
     awgConfigs.forEach(({ inbound, endpoint, text }) => {
@@ -504,26 +498,25 @@ function ClientQrModalContent({
         children: <QrPanel value={text} remark={meta.qrRemark} downloadName={meta.fileName} />,
       });
     });
-    tuicConfigs.forEach(({ endpoint, text }) => {
-      const name = client?.email || 'tuic';
-      const multi = tuicConfigs.length > 1 ? endpoint : '';
+    tuicConfigs.forEach(({ inbound, endpoint, text }) => {
+      const meta = formatTunnelConfigMeta(
+        inbound,
+        client?.email,
+        tuicConfigs.length,
+        endpoint,
+        'yaml',
+      );
       out.push({
-        key: `tuic-config-${endpoint}`,
+        key: `tuic-config-${inbound.id}-${endpoint}`,
         label: (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Tag color="orange" style={{ margin: 0 }}>
               {t('pages.clients.tuicConfig')}
             </Tag>
-            {multi && <span style={{ opacity: 0.85, fontSize: 12 }}>{multi}</span>}
+            {meta.label && <span style={{ opacity: 0.85, fontSize: 12 }}>{meta.label}</span>}
           </span>
         ),
-        children: (
-          <QrPanel
-            value={text}
-            remark={[name, multi].filter(Boolean).join(' - ')}
-            downloadName={`${[name, multi.replace(/[^\w.-]+/g, '_')].filter(Boolean).join('-')}.yaml`}
-          />
-        ),
+        children: <QrPanel value={text} remark={meta.qrRemark} downloadName={meta.fileName} />,
       });
     });
     return out;

@@ -125,6 +125,8 @@ XUI_DB_TYPE=postgres
 XUI_DB_DSN=postgres://xui:password@127.0.0.1:5432/xui?sslmode=disable
 ```
 
+如果面板已在使用本地 PostgreSQL，可再次运行 `x-ui` → **25** → **1** 检查已保存的登录信息。可用的密码不会被更改。如果之前的安装重置了数据库密码，菜单可能会询问是否恢复服务文件中保存的密码。仅当仍应使用该密码时才确认。如果服务器上没有面板数据库，菜单可以用已保存的登录信息创建一个空数据库。选项 **2** 会替换目标数据库中的数据，仅用于从 SQLite 迁移。
+
 ### 将现有的 SQLite 安装迁移到 PostgreSQL
 
 ```bash
@@ -191,7 +193,7 @@ English · فارسی · العربية · 中文（简体） · 中文（繁體
 
 ## 致谢
 
-- [Iran v2ray rules](https://github.com/chocolate4u/Iran-v2ray-rules) (许可证: **GPL-3.0**): _增强的 v2ray/xray 和 v2ray/xray-clients 路由规则，内置伊朗域名，专注于安全性和广告拦截。_
+- [Iran v2ray rules](https://github.com/FDeghy/Iran-v2ray-rules) (许可证: **GPL-3.0**): _增强的 v2ray/xray 和 v2ray/xray-clients 路由规则，内置伊朗域名，专注于安全性和广告拦截。_
 - [Russia v2ray rules](https://github.com/runetfreedom/russia-v2ray-rules-dat) (许可证: **GPL-3.0**): _此仓库包含基于俄罗斯被阻止域名和地址数据自动更新的 V2Ray 路由规则。_
 
 ## 社区工具
@@ -200,3 +202,5 @@ English · فارسی · العربية · 中文（简体） · 中文（繁體
 
 - [terraform-provider-3x-ui](https://github.com/batonogov/terraform-provider-threexui) (许可证: **MIT**): _使用 Terraform / OpenTofu 通过代码管理入站、客户端、面板设置和 Xray 配置。_
 - [3X-UI Manager](https://github.com/yukh975/3X-UI-Manager) (许可证: **MIT**): _3x-ui 的原生 Android 客户端 — 仪表板、入站、带二维码分享的客户端、节点以及多面板管理。可在 F-Droid 获取。_
+- [3x-ui-exporter](https://github.com/nike38rus/3x-ui-exporter) (许可证: **MIT**): _适用于 3x-ui 和 Xray Core 的轻量级 Prometheus 导出器和 Grafana 仪表板 — 实时流量吞吐、活跃客户端、打开的套接字、负载均衡器和延迟健康状况。_
+- [xui-rs](https://github.com/LineGM/xui-rs) (许可证: **Unlicense**): _强类型异步 Rust SDK，支持管理客户端和入站连接，以及通过 WebSocket 接收事件。_

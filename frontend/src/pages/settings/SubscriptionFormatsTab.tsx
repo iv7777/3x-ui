@@ -18,6 +18,7 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { catTabLabel } from './catTabLabel';
 import { sanitizePath, normalizePath } from './uriPath';
 import { remoteSourceBadge } from './subscriptionShared';
+import { ROUTING_DOMAIN_STRATEGIES } from '@/pages/xray/basics/constants';
 import SubJsonFinalMaskForm from './SubJsonFinalMaskForm';
 import './SubscriptionFormatsTab.css';
 
@@ -247,6 +248,20 @@ export default function SubscriptionFormatsTab({
                   </SettingListItem>
                   <SettingListItem
                     paddings="small"
+                    title={t('pages.settings.subJsonDomainStrategy')}
+                    description={t('pages.settings.subJsonDomainStrategyDesc')}
+                  >
+                    <Select
+                      id="sub-json-domain-strategy"
+                      value={allSetting.subJsonDomainStrategy || 'AsIs'}
+                      disabled={allSetting.subJsonRoutingRules.trim() !== ''}
+                      style={{ width: '100%' }}
+                      onChange={(v) => updateSetting({ subJsonDomainStrategy: v })}
+                      options={ROUTING_DOMAIN_STRATEGIES.map((s) => ({ value: s, label: s }))}
+                    />
+                  </SettingListItem>
+                  <SettingListItem
+                    paddings="small"
                     title={t('pages.settings.subJsonDns')}
                     description={t('pages.settings.subJsonDnsDesc')}
                   >
@@ -314,7 +329,7 @@ export default function SubscriptionFormatsTab({
                   >
                     <GoRegexInput
                       value={allSetting.subClashUserAgentRegex}
-                      placeholder="(?i)(clash|mihomo)"
+                      placeholder="(?i)(clash|mihomo|rabbit-hole)"
                       onChange={(value) => updateSetting({ subClashUserAgentRegex: value })}
                     />
                   </SettingListItem>

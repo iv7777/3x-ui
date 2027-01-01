@@ -81,6 +81,16 @@ export default function SubscriptionGeneralTab({
                   onChange={(v) => updateSetting({ subClashEnable: v })}
                 />
               </SettingListItem>
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.subPageEnable')}
+                description={t('pages.settings.subPageEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.subPageEnable}
+                  onChange={(v) => updateSetting({ subPageEnable: v })}
+                />
+              </SettingListItem>
               {(allSetting.subJsonEnable || allSetting.subClashEnable) && (
                 <Alert
                   type="info"
@@ -95,6 +105,28 @@ export default function SubscriptionGeneralTab({
                   }
                 />
               )}
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.subHwidRejectWithConfig')}
+                description={t('pages.settings.subHwidRejectWithConfigDesc')}
+              >
+                <Switch
+                  aria-label={t('pages.settings.subHwidRejectWithConfig')}
+                  checked={allSetting.subHwidRejectWithConfig}
+                  onChange={(v) => updateSetting({ subHwidRejectWithConfig: v })}
+                />
+              </SettingListItem>
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.subHwidManualImportOnPage')}
+                description={t('pages.settings.subHwidManualImportOnPageDesc')}
+              >
+                <Switch
+                  aria-label={t('pages.settings.subHwidManualImportOnPage')}
+                  checked={allSetting.subHwidManualImportOnPage}
+                  onChange={(v) => updateSetting({ subHwidManualImportOnPage: v })}
+                />
+              </SettingListItem>
               <SettingListItem
                 paddings="small"
                 title={t('pages.settings.subHostSortMode')}
@@ -272,6 +304,89 @@ export default function SubscriptionGeneralTab({
                   onChange={onNumber((v) => updateSetting({ subUpdates: v }))}
                 />
               </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.subRateLimitEnable')}
+                description={t('pages.settings.subRateLimitEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.subRateLimitEnable}
+                  onChange={(v) => updateSetting({ subRateLimitEnable: v })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.subRateLimit')}
+                badge={
+                  <DefaultSettingTag settingKey="subRateLimit" value={allSetting.subRateLimit} />
+                }
+                description={t('pages.settings.subRateLimitDesc')}
+              >
+                <InputNumber
+                  value={allSetting.subRateLimit}
+                  min={1}
+                  max={1000}
+                  style={{ width: '100%' }}
+                  onChange={onNumber((v) => updateSetting({ subRateLimit: v }))}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.subLeakAlertEnable')}
+                description={t('pages.settings.subLeakAlertEnableDesc')}
+              >
+                <Switch
+                  checked={allSetting.subLeakAlertEnable ?? false}
+                  onChange={(v) => updateSetting({ subLeakAlertEnable: v })}
+                />
+              </SettingListItem>
+
+              {allSetting.subLeakAlertEnable && (
+                <>
+                  <SettingListItem
+                    paddings="small"
+                    title={t('pages.settings.subLeakAlertMaxIPs')}
+                    badge={
+                      <DefaultSettingTag
+                        settingKey="subLeakAlertMaxIPs"
+                        value={allSetting.subLeakAlertMaxIPs}
+                      />
+                    }
+                    description={t('pages.settings.subLeakAlertMaxIPsDesc')}
+                  >
+                    <InputNumber
+                      value={allSetting.subLeakAlertMaxIPs}
+                      min={2}
+                      max={100}
+                      style={{ width: '100%' }}
+                      onChange={onNumber((v) => updateSetting({ subLeakAlertMaxIPs: v }))}
+                    />
+                  </SettingListItem>
+
+                  <SettingListItem
+                    paddings="small"
+                    title={t('pages.settings.subLeakAlertWindowHours')}
+                    badge={
+                      <DefaultSettingTag
+                        settingKey="subLeakAlertWindowHours"
+                        value={allSetting.subLeakAlertWindowHours}
+                      />
+                    }
+                    description={t('pages.settings.subLeakAlertWindowHoursDesc')}
+                  >
+                    <InputNumber
+                      value={allSetting.subLeakAlertWindowHours}
+                      min={1}
+                      max={168}
+                      style={{ width: '100%' }}
+                      onChange={onNumber((v) => updateSetting({ subLeakAlertWindowHours: v }))}
+                    />
+                  </SettingListItem>
+                </>
+              )}
 
               <SettingListItem
                 paddings="small"

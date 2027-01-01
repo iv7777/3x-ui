@@ -25,6 +25,32 @@ describe('link-label parseLinkParts', () => {
     expect(parts && linkMetaText(parts)).toBe('Germany-john@example.com:443');
   });
 
+  it.each([
+    [
+      { net: false, tls: 'tls' },
+      { network: '', security: 'TLS', port: '443' },
+    ],
+    [
+      { net: 'tcp', tls: 1 },
+      { network: 'TCP', security: '', port: '443' },
+    ],
+    [
+      { net: 'ws', tls: 'tls', port: {} },
+      { network: 'WS', security: 'TLS', port: '' },
+    ],
+  ])('leaves out only the VMess metadata of the wrong type: %j', (metadata, labels) => {
+    const payload = {
+      v: '2',
+      ps: 'imported',
+      add: 'example.test',
+      port: 443,
+      id: '00000000-0000-4000-8000-000000000001',
+      ...metadata,
+    };
+    const parts = parseLinkParts(`vmess://${btoa(JSON.stringify(payload))}`);
+    expect(parts).toEqual({ protocol: 'Vmess', remark: 'imported', ...labels });
+  });
+
   it('returns null for an unparseable scheme', () => {
     expect(parseLinkParts('not-a-link')).toBeNull();
   });
@@ -41,6 +67,35 @@ describe('link-label parseLinkParts', () => {
     expect(parts?.port).toBe('8443');
     expect(parts?.remark).toBe('mt-inbound');
     expect(parts && linkMetaText(parts)).toBe('mt-inbound:8443');
+  });
+
+  // A masque link names its transport as type=masque, which would repeat the protocol
+  // tag; the one thing that varies is the HTTP version the client dials.
+  it('labels a masque link with the HTTP version it dials instead of a second MASQUE tag', () => {
+    const parts = parseLinkParts(
+      'masque://host.example.com:8443?type=masque&security=tls&alpn=h2#masque-inbound',
+    );
+    expect(parts).toEqual({
+      protocol: 'MASQUE',
+      network: 'H2',
+      security: 'TLS',
+      remark: 'masque-inbound',
+      port: '8443',
+    });
+  });
+
+  // Hysteria2's URI scheme lets the port be a hop list, which the URL parser refuses as a port.
+  it.each([
+    [
+      'hysteria2://letmein@example.com:123,5000-6000/?insecure=1&sni=real.example.com#hop-node',
+      'hop-node',
+      '123,5000-6000',
+    ],
+    ['hy2://letmein@[2001:db8::1]:5000-6000?sni=real.example.com#v6-hop', 'v6-hop', '5000-6000'],
+  ])('labels a hysteria2 link whose address carries hop ports: %s', (link, remark, port) => {
+    const parts = parseLinkParts(link);
+    expect(parts).toEqual({ protocol: 'Hysteria2', network: '', security: '', remark, port });
+    expect(parts && linkMetaText(parts)).toBe(`${remark}:${port}`);
   });
 
   // AmneziaWG's vpn:// links are base64url of a plain .conf text, not a

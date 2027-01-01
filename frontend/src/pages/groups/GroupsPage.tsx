@@ -1,6 +1,7 @@
-import { lazy, useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -29,6 +30,7 @@ import {
   EditOutlined,
   LinkOutlined,
   MoreOutlined,
+  PartitionOutlined,
   PieChartOutlined,
   PlusOutlined,
   RetweetOutlined,
@@ -38,7 +40,6 @@ import {
   UsergroupDeleteOutlined,
 } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { z } from 'zod';
 
 import { useTheme } from '@/hooks/useTheme';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
@@ -49,41 +50,30 @@ import { setMessageInstance } from '@/utils/messageBus';
 import AppSidebar from '@/layouts/AppSidebar';
 import { LazyMount } from '@/components/utility';
 import { keys } from '@/api/queryKeys';
-import {
-  ClientRecordSchema,
-  GroupSummaryListSchema,
-  type ClientRecord,
-  type GroupSummary,
-} from '@/schemas/client';
+import { fetchGroupClients, type GroupBulkScope } from '@/api/groupClients';
+import { GroupSummaryListSchema, type GroupSummary } from '@/schemas/client';
 import { parseMsg } from '@/utils/zodValidate';
-
-const ClientRecordListSchema = z
-  .array(ClientRecordSchema)
-  .nullable()
-  .transform((v) => v ?? []);
+import HostGroupSelect from './HostGroupSelect';
+import './GroupsPage.css';
 
 const SubLinksModal = lazy(() => import('../clients/SubLinksModal'));
 const ClientBulkAdjustModal = lazy(() => import('../clients/ClientBulkAdjustModal'));
-const GroupAddClientsModal = lazy(() => import('./GroupAddClientsModal'));
-const GroupRemoveClientsModal = lazy(() => import('./GroupRemoveClientsModal'));
+const GroupClientsModal = lazy(() => import('./GroupClientsModal'));
+const GroupHostRulesModal = lazy(() => import('./GroupHostRulesModal'));
 
 const JSON_HEADERS = { headers: { 'Content-Type': 'application/json' } } as const;
+
+function sameIds(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const ids = new Set(a);
+  return b.every((id) => ids.has(id));
+}
 
 async function fetchGroups(): Promise<GroupSummary[]> {
   const msg = await HttpUtil.get('/panel/api/clients/groups', undefined, { silent: true });
   if (!msg?.success) throw new Error(msg?.msg || 'Failed to load groups');
   const validated = parseMsg(msg, GroupSummaryListSchema, 'clients/groups');
   return validated.obj ?? [];
-}
-
-async function fetchEmailsForGroup(name: string): Promise<string[]> {
-  const msg = await HttpUtil.get<string[]>(
-    `/panel/api/clients/groups/${encodeURIComponent(name)}/emails`,
-    undefined,
-    { silent: true },
-  );
-  if (!msg?.success || !Array.isArray(msg.obj)) return [];
-  return msg.obj;
 }
 
 export default function GroupsPage() {
@@ -110,22 +100,23 @@ export default function GroupsPage() {
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const loading = groupsQuery.isFetching;
   const fetched = groupsQuery.data !== undefined || groupsQuery.isError;
-  const fetchError = groupsQuery.error ? (groupsQuery.error as Error).message : '';
+  const fetchError = groupsQuery.isLoadingError ? groupsQuery.error.message : '';
+  const refreshError = groupsQuery.isRefetchError ? groupsQuery.error.message : '';
 
   const invalidate = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: keys.clients.root() });
   }, [queryClient]);
 
   const createMut = useMutation({
-    mutationFn: (body: { name: string }) =>
+    mutationFn: (body: { name: string; hostGroupIds: string[] }) =>
       HttpUtil.post('/panel/api/clients/groups/create', body, JSON_HEADERS),
     onSuccess: (msg) => {
       if (msg?.success) invalidate();
     },
   });
 
-  const renameMut = useMutation({
-    mutationFn: (body: { oldName: string; newName: string }) =>
+  const editMut = useMutation({
+    mutationFn: (body: { oldName: string; newName: string; hostGroupIds: string[] }) =>
       HttpUtil.post('/panel/api/clients/groups/rename', body, JSON_HEADERS),
     onSuccess: (msg) => {
       if (msg?.success) invalidate();
@@ -150,30 +141,23 @@ export default function GroupsPage() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createName, setCreateName] = useState('');
+  const [createHostGroupIds, setCreateHostGroupIds] = useState<string[]>([]);
 
-  const [renameOpen, setRenameOpen] = useState(false);
-  const [renameTarget, setRenameTarget] = useState<GroupSummary | null>(null);
-  const [renameValue, setRenameValue] = useState('');
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<GroupSummary | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editHostGroupIds, setEditHostGroupIds] = useState<string[]>([]);
 
   const [subLinksOpen, setSubLinksOpen] = useState(false);
+  const [hostRulesOpen, setHostRulesOpen] = useState(false);
+  const [hostRulesGroup, setHostRulesGroup] = useState<GroupSummary | null>(null);
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [addClientsOpen, setAddClientsOpen] = useState(false);
   const [removeClientsOpen, setRemoveClientsOpen] = useState(false);
-  const [groupEmails, setGroupEmails] = useState<string[]>([]);
+  const [adjustScope, setAdjustScope] = useState<(GroupBulkScope & { count: number }) | null>(null);
+  // Each action that opens a dialog takes a turn: a read one of them waits for opens nothing in a later one.
+  const dialogTurn = useRef(0);
   const [groupForAction, setGroupForAction] = useState<GroupSummary | null>(null);
-
-  const allClientsQuery = useQuery<ClientRecord[]>({
-    queryKey: keys.clients.all(),
-    queryFn: async () => {
-      const msg = await HttpUtil.get('/panel/api/clients/list', undefined, { silent: true });
-      if (!msg?.success) throw new Error(msg?.msg || 'Failed to load clients');
-      const validated = parseMsg(msg, ClientRecordListSchema, 'clients/list');
-      return validated.obj ?? [];
-    },
-    enabled: addClientsOpen || removeClientsOpen || subLinksOpen,
-    staleTime: 30_000,
-  });
-  const allClients = allClientsQuery.data ?? [];
 
   const totalGroups = groups.length;
   const totalClients = useMemo(
@@ -188,7 +172,9 @@ export default function GroupsPage() {
   const totalDownload = useMemo(() => groups.reduce((acc, g) => acc + (g.down || 0), 0), [groups]);
 
   function openCreate() {
+    dialogTurn.current++;
     setCreateName('');
+    setCreateHostGroupIds([]);
     setCreateOpen(true);
   }
 
@@ -199,43 +185,56 @@ export default function GroupsPage() {
       messageApi.error(t('pages.groups.renameCollision', { name }));
       return;
     }
-    const msg = await createMut.mutateAsync({ name });
+    const msg = await createMut.mutateAsync({ name, hostGroupIds: createHostGroupIds });
     if (msg?.success) {
       messageApi.success(t('pages.groups.createSuccess', { name }));
       setCreateOpen(false);
     }
   }
 
-  function openRename(g: GroupSummary) {
-    setRenameTarget(g);
-    setRenameValue(g.name);
-    setRenameOpen(true);
+  function openEdit(g: GroupSummary) {
+    dialogTurn.current++;
+    setEditTarget(g);
+    setEditName(g.name);
+    setEditHostGroupIds(g.hostGroupIds ?? []);
+    setEditOpen(true);
   }
 
-  async function confirmRename() {
-    if (!renameTarget) return;
-    const next = renameValue.trim();
-    if (!next || next === renameTarget.name) {
-      setRenameOpen(false);
-      return;
-    }
+  async function confirmEdit() {
+    if (!editTarget) return;
+    const next = editName.trim();
+    if (!next) return;
+    const nameChanged = next !== editTarget.name;
     if (
-      groups.some(
-        (g) => g.name.toLowerCase() === next.toLowerCase() && g.name !== renameTarget.name,
-      )
+      nameChanged &&
+      groups.some((g) => g.name !== editTarget.name && g.name.toLowerCase() === next.toLowerCase())
     ) {
       messageApi.error(t('pages.groups.renameCollision', { name: next }));
       return;
     }
-    const msg = await renameMut.mutateAsync({ oldName: renameTarget.name, newName: next });
+    const previousHostGroupIds = editTarget.hostGroupIds ?? [];
+    if (!nameChanged && sameIds(previousHostGroupIds, editHostGroupIds)) {
+      setEditOpen(false);
+      return;
+    }
+    const msg = await editMut.mutateAsync({
+      oldName: editTarget.name,
+      newName: next,
+      hostGroupIds: editHostGroupIds,
+    });
     if (msg?.success) {
       const affected = (msg.obj as { affected?: number } | undefined)?.affected ?? 0;
-      messageApi.success(t('pages.groups.renameSuccess', { count: affected }));
-      setRenameOpen(false);
+      if (nameChanged) {
+        messageApi.success(t('pages.groups.renameSuccess', { count: affected }));
+      } else {
+        messageApi.success(t('pages.groups.hostRulesSaved', { name: next }));
+      }
+      setEditOpen(false);
     }
   }
 
   function onDelete(g: GroupSummary) {
+    dialogTurn.current++;
     modal.confirm({
       title: t('pages.groups.deleteConfirmTitle', { name: g.name }),
       content: t('pages.groups.deleteConfirmContent', { count: g.clientCount }),
@@ -252,39 +251,66 @@ export default function GroupsPage() {
     });
   }
 
-  async function openSubLinksFor(g: GroupSummary) {
+  function openSubLinksFor(g: GroupSummary) {
     if (!g.clientCount) {
       messageApi.info(t('pages.groups.emptyForAction'));
       return;
     }
-    const emails = await fetchEmailsForGroup(g.name);
-    if (emails.length === 0) {
-      messageApi.info(t('pages.groups.emptyForAction'));
-      return;
-    }
+    dialogTurn.current++;
     setGroupForAction(g);
-    setGroupEmails(emails);
     setSubLinksOpen(true);
   }
 
-  async function openAdjustFor(g: GroupSummary) {
+  async function freezeGroup(g: GroupSummary) {
     if (!g.clientCount) {
       messageApi.info(t('pages.groups.emptyForAction'));
-      return;
+      return null;
     }
-    const emails = await fetchEmailsForGroup(g.name);
-    if (emails.length === 0) {
-      messageApi.info(t('pages.groups.emptyForAction'));
-      return;
+    const turn = ++dialogTurn.current;
+    try {
+      const result = await fetchGroupClients({ group: g.name, mode: 'remove', freeze: true });
+      if (dialogTurn.current !== turn) return null;
+      if (!result.total || !result.scopeToken) {
+        messageApi.info(t('pages.groups.emptyForAction'));
+        return null;
+      }
+      return { group: g.name, count: result.total, scopeToken: result.scopeToken };
+    } catch (error) {
+      if (dialogTurn.current === turn) {
+        messageApi.error((error instanceof Error && error.message) || t('somethingWentWrong'));
+      }
+      return null;
     }
-    setGroupForAction(g);
-    setGroupEmails(emails);
+  }
+
+  async function openAdjustFor(g: GroupSummary) {
+    const scope = await freezeGroup(g);
+    if (!scope) return;
+    setAdjustScope(scope);
     setAdjustOpen(true);
   }
 
   function openAddClientsFor(g: GroupSummary) {
+    dialogTurn.current++;
     setGroupForAction(g);
     setAddClientsOpen(true);
+  }
+
+  function openHostRulesFor(g: GroupSummary) {
+    dialogTurn.current++;
+    setHostRulesGroup(g);
+    setHostRulesOpen(true);
+  }
+
+  async function saveHostRules(name: string, hostGroupIds: string[]): Promise<boolean> {
+    // By body, not by path: a name with a slash in it matches no route.
+    const msg = await editMut.mutateAsync({ oldName: name, newName: name, hostGroupIds });
+    if (msg?.success) {
+      messageApi.success(t('pages.groups.hostRulesSaved', { name }));
+      return true;
+    }
+    messageApi.error(msg?.msg || t('somethingWentWrong'));
+    return false;
   }
 
   function openRemoveClientsFor(g: GroupSummary) {
@@ -292,29 +318,26 @@ export default function GroupsPage() {
       messageApi.info(t('pages.groups.emptyForAction'));
       return;
     }
+    dialogTurn.current++;
     setGroupForAction(g);
     setRemoveClientsOpen(true);
   }
 
-  function onDeleteClients(g: GroupSummary) {
-    if (!g.clientCount) {
-      messageApi.info(t('pages.groups.emptyForAction'));
-      return;
-    }
+  async function onDeleteClients(g: GroupSummary) {
+    const scope = await freezeGroup(g);
+    if (!scope) return;
     modal.confirm({
       title: t('pages.groups.deleteClientsConfirmTitle', { name: g.name }),
-      content: t('pages.groups.deleteClientsConfirmContent', { count: g.clientCount }),
+      content: t('pages.groups.deleteClientsConfirmContent', { count: scope.count }),
       okText: t('delete'),
       okType: 'danger',
       cancelText: t('cancel'),
       onOk: async () => {
-        const emails = await fetchEmailsForGroup(g.name);
-        if (emails.length === 0) return;
-        const msg = await bulkDelete(emails);
+        const msg = await bulkDelete({ group: scope.group, scopeToken: scope.scopeToken });
         if (msg?.success) {
           const ok = msg.obj?.deleted ?? 0;
           const skipped = msg.obj?.skipped ?? [];
-          const failed = skipped.length;
+          const failed = msg.obj?.skippedCount ?? skipped.length;
           if (failed === 0) {
             messageApi.success(t('pages.groups.deleteClientsSuccess', { count: ok }));
           } else {
@@ -335,6 +358,7 @@ export default function GroupsPage() {
       messageApi.info(t('pages.groups.emptyForAction'));
       return;
     }
+    dialogTurn.current++;
     modal.confirm({
       title: t('pages.groups.resetConfirmTitle', { name: g.name }),
       content: t('pages.groups.resetConfirmContent'),
@@ -380,10 +404,16 @@ export default function GroupsPage() {
         onClick: () => openAddClientsFor(row),
       },
       {
-        key: 'rename',
+        key: 'hostRules',
+        icon: <PartitionOutlined aria-hidden />,
+        label: t('pages.groups.hostRules'),
+        onClick: () => openHostRulesFor(row),
+      },
+      {
+        key: 'edit',
         icon: <EditOutlined aria-hidden />,
-        label: t('pages.groups.rename'),
-        onClick: () => openRename(row),
+        label: t('pages.groups.editGroup'),
+        onClick: () => openEdit(row),
       },
       { type: 'divider' },
       {
@@ -416,7 +446,7 @@ export default function GroupsPage() {
     {
       title: t('pages.clients.actions'),
       key: 'actions',
-      width: 90,
+      width: 130,
       render: (_v, row) => (
         <Space size={4}>
           <Dropdown trigger={['click']} menu={{ items: rowActions(row) }}>
@@ -428,14 +458,24 @@ export default function GroupsPage() {
               icon={<MoreOutlined aria-hidden />}
             />
           </Dropdown>
-          <Tooltip title={t('pages.groups.rename')}>
+          <Tooltip title={t('pages.groups.hostRules')}>
             <Button
-              aria-label={t('pages.groups.rename')}
+              aria-label={`${t('pages.groups.hostRules')}: ${row.name}`}
+              size="small"
+              type="text"
+              style={{ fontSize: 16 }}
+              icon={<PartitionOutlined aria-hidden />}
+              onClick={() => openHostRulesFor(row)}
+            />
+          </Tooltip>
+          <Tooltip title={t('pages.groups.editGroup')}>
+            <Button
+              aria-label={`${t('pages.groups.editGroup')}: ${row.name}`}
               size="small"
               type="text"
               style={{ fontSize: 16 }}
               icon={<EditOutlined aria-hidden />}
-              onClick={() => openRename(row)}
+              onClick={() => openEdit(row)}
             />
           </Tooltip>
         </Space>
@@ -457,6 +497,23 @@ export default function GroupsPage() {
       key: 'clientCount',
       width: 180,
       render: (count: number) => <span>{count || 0}</span>,
+    },
+    {
+      title: t('pages.groups.hostRules'),
+      dataIndex: 'hostGroupIds',
+      key: 'hostGroupIds',
+      width: 140,
+      render: (ids: string[] | null | undefined, row) => (
+        <Button
+          aria-label={`${t('pages.groups.hostRules')}: ${row.name}`}
+          type="link"
+          size="small"
+          style={{ paddingInline: 0 }}
+          onClick={() => openHostRulesFor(row)}
+        >
+          {ids?.length || 0}
+        </Button>
+      ),
     },
     {
       title: t('pages.groups.upload'),
@@ -488,6 +545,13 @@ export default function GroupsPage() {
     return classes.join(' ');
   }, [isDark, isUltra]);
 
+  const emptyState = (
+    <div className="card-empty">
+      <TagsOutlined aria-hidden style={{ fontSize: 32, marginBottom: 8 }} />
+      <div>{t('noData')}</div>
+    </div>
+  );
+
   return (
     <ConfigProvider theme={antdThemeConfig}>
       {messageContextHolder}
@@ -518,6 +582,24 @@ export default function GroupsPage() {
                 />
               ) : (
                 <Row gutter={[isMobile ? 8 : 16, isMobile ? 8 : 12]}>
+                  {refreshError && (
+                    <Col span={24}>
+                      <Alert
+                        type="warning"
+                        showIcon
+                        title={refreshError}
+                        action={
+                          <Button
+                            size="small"
+                            loading={loading}
+                            onClick={() => groupsQuery.refetch()}
+                          >
+                            {t('refresh')}
+                          </Button>
+                        }
+                      />
+                    </Col>
+                  )}
                   <Col span={24}>
                     <Card size="small" hoverable className="summary-card">
                       <Row gutter={[16, isMobile ? 16 : 12]}>
@@ -541,11 +623,15 @@ export default function GroupsPage() {
                             value={0}
                             formatter={() => (
                               <span>
-                                <ArrowUpOutlined aria-hidden />{' '}
-                                {SizeFormatter.sizeFormat(totalUpload)}
+                                <span className="nowrap">
+                                  <ArrowUpOutlined aria-hidden />{' '}
+                                  {SizeFormatter.sizeFormat(totalUpload)}
+                                </span>
                                 {' / '}
-                                <ArrowDownOutlined aria-hidden />{' '}
-                                {SizeFormatter.sizeFormat(totalDownload)}
+                                <span className="nowrap">
+                                  <ArrowDownOutlined aria-hidden />{' '}
+                                  {SizeFormatter.sizeFormat(totalDownload)}
+                                </span>
                               </span>
                             )}
                           />
@@ -565,6 +651,7 @@ export default function GroupsPage() {
                     <Card
                       size="small"
                       hoverable
+                      className="groups-card"
                       title={
                         <div className="card-toolbar">
                           <Button
@@ -578,22 +665,106 @@ export default function GroupsPage() {
                         </div>
                       }
                     >
-                      <Table<GroupSummary>
-                        dataSource={groups}
-                        columns={columns}
-                        rowKey="name"
-                        size="small"
-                        pagination={false}
-                        loading={loading}
-                        locale={{
-                          emptyText: (
-                            <div className="card-empty">
-                              <TagsOutlined aria-hidden style={{ fontSize: 32, marginBottom: 8 }} />
-                              <div>{t('noData')}</div>
-                            </div>
-                          ),
-                        }}
-                      />
+                      {isMobile ? (
+                        <Spin aria-live="off" spinning={loading}>
+                          <div className="group-cards">
+                            {groups.length === 0
+                              ? emptyState
+                              : groups.map((row) => (
+                                  <div key={row.name} className="group-card">
+                                    <div className="group-card-head">
+                                      <div className="group-card-title">
+                                        <Tag color="geekblue" className="group-card-name">
+                                          {row.name}
+                                        </Tag>
+                                      </div>
+                                      <div className="group-card-actions">
+                                        <Tooltip title={t('pages.groups.hostRules')}>
+                                          <Button
+                                            aria-label={`${t('pages.groups.hostRules')}: ${row.name}`}
+                                            size="small"
+                                            type="text"
+                                            style={{ fontSize: 16 }}
+                                            icon={<PartitionOutlined aria-hidden />}
+                                            onClick={() => openHostRulesFor(row)}
+                                          />
+                                        </Tooltip>
+                                        <Tooltip title={t('pages.groups.editGroup')}>
+                                          <Button
+                                            aria-label={`${t('pages.groups.editGroup')}: ${row.name}`}
+                                            size="small"
+                                            type="text"
+                                            style={{ fontSize: 16 }}
+                                            icon={<EditOutlined aria-hidden />}
+                                            onClick={() => openEdit(row)}
+                                          />
+                                        </Tooltip>
+                                        <Dropdown
+                                          trigger={['click']}
+                                          placement="bottomRight"
+                                          menu={{ items: rowActions(row) }}
+                                        >
+                                          <Button
+                                            aria-label={`${t('more')}: ${row.name}`}
+                                            size="small"
+                                            type="text"
+                                            style={{ fontSize: 16 }}
+                                            icon={<MoreOutlined aria-hidden />}
+                                          />
+                                        </Dropdown>
+                                      </div>
+                                    </div>
+
+                                    <dl className="group-card-stats">
+                                      <div>
+                                        <dt>{t('pages.groups.clientCount')}</dt>
+                                        <dd>{row.clientCount || 0}</dd>
+                                      </div>
+                                      <div>
+                                        <dt>{t('pages.groups.hostRules')}</dt>
+                                        <dd>
+                                          <Button
+                                            aria-label={`${t('pages.groups.hostRules')}: ${row.name}`}
+                                            type="link"
+                                            size="small"
+                                            className="group-card-link"
+                                            onClick={() => openHostRulesFor(row)}
+                                          >
+                                            {row.hostGroupIds?.length || 0}
+                                          </Button>
+                                        </dd>
+                                      </div>
+                                      <div>
+                                        <dt>{t('pages.groups.trafficUsed')}</dt>
+                                        <dd>{SizeFormatter.sizeFormat(row.trafficUsed || 0)}</dd>
+                                        <dd className="group-card-traffic">
+                                          <span title={t('pages.groups.upload')}>
+                                            <ArrowUpOutlined aria-hidden />
+                                            {SizeFormatter.sizeFormat(row.up || 0)}
+                                          </span>
+                                          <span title={t('pages.groups.download')}>
+                                            <ArrowDownOutlined aria-hidden />
+                                            {SizeFormatter.sizeFormat(row.down || 0)}
+                                          </span>
+                                        </dd>
+                                      </div>
+                                    </dl>
+                                  </div>
+                                ))}
+                          </div>
+                        </Spin>
+                      ) : (
+                        <Table<GroupSummary>
+                          dataSource={groups}
+                          columns={columns}
+                          rowKey="name"
+                          size="small"
+                          pagination={false}
+                          loading={loading}
+                          scroll={{ x: 'max-content' }}
+                          locale={{ emptyText: emptyState }}
+                        />
+                      )}
                     </Card>
                   </Col>
                 </Row>
@@ -623,96 +794,105 @@ export default function GroupsPage() {
                 autoFocus
               />
             </Form.Item>
-          </Form>
-        </Modal>
-
-        <Modal
-          open={renameOpen}
-          title={renameTarget ? t('pages.groups.renameTitle', { name: renameTarget.name }) : ''}
-          okText={t('save')}
-          cancelText={t('cancel')}
-          confirmLoading={renameMut.isPending}
-          onCancel={() => setRenameOpen(false)}
-          onOk={confirmRename}
-          destroyOnHidden
-        >
-          <Form layout="vertical">
-            <Form.Item label={t('pages.groups.name')} htmlFor={`${uid}-rename-name`}>
-              <Input
-                id={`${uid}-rename-name`}
-                value={renameValue}
-                onChange={(e) => setRenameValue(e.target.value)}
-                onPressEnter={confirmRename}
-                placeholder={t('pages.clients.groupPlaceholder')}
-                autoFocus
-              />
+            <Form.Item label={t('pages.groups.hostRules')} extra={t('pages.groups.hostRulesHint')}>
+              <HostGroupSelect value={createHostGroupIds} onChange={setCreateHostGroupIds} />
             </Form.Item>
           </Form>
         </Modal>
 
-        <LazyMount when={subLinksOpen}>
-          <SubLinksModal
-            open={subLinksOpen}
-            emails={groupEmails}
-            clients={allClients}
-            subSettings={subSettings}
-            onOpenChange={setSubLinksOpen}
+        <Modal
+          open={editOpen}
+          title={editTarget ? t('pages.groups.editGroupTitle', { name: editTarget.name }) : ''}
+          okText={t('save')}
+          cancelText={t('cancel')}
+          confirmLoading={editMut.isPending}
+          onCancel={() => setEditOpen(false)}
+          onOk={confirmEdit}
+          destroyOnHidden
+        >
+          <Form layout="vertical">
+            <Form.Item label={t('pages.groups.name')} htmlFor={`${uid}-edit-name`}>
+              <Input
+                id={`${uid}-edit-name`}
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                onPressEnter={confirmEdit}
+                placeholder={t('pages.clients.groupPlaceholder')}
+                autoFocus
+              />
+            </Form.Item>
+            <Form.Item label={t('pages.groups.hostRules')} extra={t('pages.groups.hostRulesHint')}>
+              <HostGroupSelect value={editHostGroupIds} onChange={setEditHostGroupIds} />
+            </Form.Item>
+          </Form>
+        </Modal>
+
+        <LazyMount when={hostRulesOpen}>
+          <GroupHostRulesModal
+            open={hostRulesOpen}
+            group={hostRulesGroup}
+            onOpenChange={setHostRulesOpen}
+            save={saveHostRules}
           />
         </LazyMount>
 
-        <LazyMount when={adjustOpen}>
-          <ClientBulkAdjustModal
-            open={adjustOpen}
-            count={groupEmails.length}
-            onOpenChange={setAdjustOpen}
-            onSubmit={async (addDays, addBytes, flow, limitHwid, adTag) => {
-              const msg = await bulkAdjust(groupEmails, addDays, addBytes, flow, limitHwid, adTag);
-              if (msg?.success) {
-                const obj = msg.obj ?? { adjusted: 0 };
-                messageApi.success(
-                  t('pages.groups.adjustSuccess', {
-                    count: obj.adjusted ?? 0,
-                    name: groupForAction?.name ?? '',
-                  }),
+        {subLinksOpen && groupForAction && (
+          <LazyMount when={subLinksOpen}>
+            <SubLinksModal
+              key={groupForAction.name}
+              open
+              group={groupForAction.name}
+              subSettings={subSettings}
+              onOpenChange={setSubLinksOpen}
+            />
+          </LazyMount>
+        )}
+
+        {adjustOpen && adjustScope && (
+          <LazyMount when={adjustOpen}>
+            <ClientBulkAdjustModal
+              open
+              count={adjustScope.count}
+              onOpenChange={setAdjustOpen}
+              onSubmit={async (addDays, addBytes, flow, limitHwid, adTag, externalLinks) => {
+                const { group, scopeToken } = adjustScope;
+                const msg = await bulkAdjust(
+                  { group, scopeToken },
+                  addDays,
+                  addBytes,
+                  flow,
+                  limitHwid,
+                  adTag,
+                  externalLinks,
                 );
-                return obj;
-              }
-              return null;
-            }}
-          />
-        </LazyMount>
+                return (msg?.success && msg.obj) || null;
+              }}
+            />
+          </LazyMount>
+        )}
 
-        <LazyMount when={addClientsOpen}>
-          <GroupAddClientsModal
-            open={addClientsOpen}
-            groupName={groupForAction?.name ?? null}
-            candidates={allClients.filter((c) => c.group !== groupForAction?.name)}
-            onClose={() => setAddClientsOpen(false)}
-            onSubmit={async (emails) => {
-              const msg = await bulkAddToGroup(emails, groupForAction?.name ?? '');
-              if (msg?.success) {
-                return (msg.obj as { affected?: number } | undefined) ?? { affected: 0 };
-              }
-              return null;
-            }}
-          />
-        </LazyMount>
-
-        <LazyMount when={removeClientsOpen}>
-          <GroupRemoveClientsModal
-            open={removeClientsOpen}
-            groupName={groupForAction?.name ?? null}
-            members={allClients.filter((c) => c.group === groupForAction?.name)}
-            onClose={() => setRemoveClientsOpen(false)}
-            onSubmit={async (emails) => {
-              const msg = await bulkRemoveFromGroup(emails);
-              if (msg?.success) {
-                return (msg.obj as { affected?: number } | undefined) ?? { affected: 0 };
-              }
-              return null;
-            }}
-          />
-        </LazyMount>
+        {(addClientsOpen || removeClientsOpen) && groupForAction && (
+          <LazyMount when={addClientsOpen || removeClientsOpen}>
+            <GroupClientsModal
+              key={(addClientsOpen ? 'add:' : 'remove:') + groupForAction.name}
+              mode={addClientsOpen ? 'add' : 'remove'}
+              group={groupForAction.name}
+              onClose={() => {
+                setAddClientsOpen(false);
+                setRemoveClientsOpen(false);
+              }}
+              onSubmit={async (selection) => {
+                const group = groupForAction.name;
+                const msg = addClientsOpen
+                  ? await bulkAddToGroup(selection, group)
+                  : await bulkRemoveFromGroup({ group, selection });
+                return msg?.success
+                  ? ((msg.obj as { affected?: number } | undefined) ?? { affected: 0 })
+                  : null;
+              }}
+            />
+          </LazyMount>
+        )}
       </Layout>
     </ConfigProvider>
   );
