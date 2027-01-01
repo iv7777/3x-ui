@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,11 @@ func TestParseVmessLink(t *testing.T) {
 	}
 	if res.Outbound["protocol"] != "vmess" {
 		t.Errorf("expected vmess protocol, got %v", res.Outbound["protocol"])
+	}
+	// xray-core 26.12.22 refuses the nested vnext form.
+	want := map[string]any{"address": "1.2.3.4", "port": 443, "id": "uuid", "security": "auto"}
+	if !reflect.DeepEqual(res.Outbound["settings"], want) {
+		t.Errorf("settings = %v, want %v", res.Outbound["settings"], want)
 	}
 	if res.Outbound["tag"] != "test" {
 		t.Errorf("expected tag 'test', got %v", res.Outbound["tag"])
@@ -457,7 +463,7 @@ func TestParseShadowsocks(t *testing.T) {
 			if res.Outbound["protocol"] != "shadowsocks" {
 				t.Fatalf("protocol = %v, want shadowsocks", res.Outbound["protocol"])
 			}
-			srv := res.Outbound["settings"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+			srv := res.Outbound["settings"].(map[string]any)
 			if srv["address"] != c.host {
 				t.Errorf("address = %v, want %v", srv["address"], c.host)
 			}
@@ -481,7 +487,7 @@ func TestParseShadowsocksTLSQueryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse ss tls: %v", err)
 	}
-	srv := res.Outbound["settings"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	srv := res.Outbound["settings"].(map[string]any)
 	if srv["address"] != "example.com" || srv["port"] != 443 {
 		t.Fatalf("server = %v", srv)
 	}

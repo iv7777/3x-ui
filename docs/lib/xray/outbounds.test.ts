@@ -47,32 +47,28 @@ describe('buildOutbound — proxy protocols', () => {
     expect('vnext' in s).toBe(false);
   });
 
-  it('vmess uses the vnext settings form', () => {
-    const ob = buildOutbound({ kind: 'vmess', tag: 'm', server: { ...base, id: 'uuid-2' } });
-    const vnext = (ob.settings as { vnext: Array<Record<string, unknown>> }).vnext;
-    expect(vnext[0].address).toBe('example.com');
-    expect(vnext[0].port).toBe(443);
-    const users = vnext[0].users as Array<Record<string, unknown>>;
-    expect(users[0].id).toBe('uuid-2');
-    expect(users[0].security).toBe('auto');
-  });
-
-  it('trojan uses servers[] with a password', () => {
-    const ob = buildOutbound({ kind: 'trojan', tag: 't', server: { ...base, password: 'pw' } });
-    const servers = (ob.settings as { servers: Array<Record<string, unknown>> }).servers;
-    expect(servers[0].address).toBe('example.com');
-    expect(servers[0].password).toBe('pw');
-  });
-
-  it('shadowsocks servers[] include a method', () => {
-    const ob = buildOutbound({
-      kind: 'shadowsocks',
-      tag: 's',
-      server: { ...base, password: 'pw', method: 'aes-256-gcm' },
-    });
-    const servers = (ob.settings as { servers: Array<Record<string, unknown>> }).servers;
-    expect(servers[0].method).toBe('aes-256-gcm');
-    expect(servers[0].password).toBe('pw');
+  // xray-core 26.12.22 refuses the nested vnext/servers lists, so a pasted one stops the core.
+  it.each([
+    [
+      'vmess',
+      { id: 'uuid-2' },
+      { address: 'example.com', port: 443, id: 'uuid-2', security: 'auto' },
+    ],
+    ['trojan', { password: 'pw' }, { address: 'example.com', port: 443, password: 'pw' }],
+    [
+      'shadowsocks',
+      { password: 'pw', method: 'aes-256-gcm' },
+      { address: 'example.com', port: 443, password: 'pw', method: 'aes-256-gcm' },
+    ],
+    [
+      'socks',
+      { username: 'u', password: 'p' },
+      { address: 'example.com', port: 443, user: 'u', pass: 'p' },
+    ],
+    ['http', {}, { address: 'example.com', port: 443 }],
+  ] as const)('%s uses the flat settings form', (kind, credentials, settings) => {
+    const ob = buildOutbound({ kind, tag: 'x', server: { ...base, ...credentials } });
+    expect(ob.settings).toEqual(settings);
   });
 
   it('coerces a string port to a number', () => {

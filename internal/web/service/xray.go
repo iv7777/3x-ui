@@ -19,6 +19,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/tuic"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/maskcompat"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/outboundcompat"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"go.uber.org/atomic"
@@ -440,6 +441,8 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 	if prepend, appendList, err := subSvc.activeOutboundsSplit(); err == nil && (len(prepend) > 0 || len(appendList) > 0) {
 		mergeSubscriptionOutbounds(xrayConfig, prepend, appendList)
 	}
+	// After the merge, so it reaches cached subscription outbounds as well as a pasted template.
+	xrayConfig.OutboundConfigs = flattenProxyOutbounds(xrayConfig.OutboundConfigs)
 
 	// Route opted-in local mtproto inbounds through the core's router. Each one
 	// gets a loopback SOCKS bridge — tagged with the inbound's own tag so it is
@@ -1903,6 +1906,19 @@ func healOutboundStreams(raw json_util.RawMessage, heals ...func(stream map[stri
 		}
 	}
 	if !changed {
+		return raw
+	}
+	if rewritten, err := json.Marshal(outbounds); err == nil {
+		return rewritten
+	}
+	return raw
+}
+
+// flattenProxyOutbounds lifts nested vnext/servers settings, one of which makes xray-core 26.12.22
+// (#7505) refuse the whole config; untouched lists keep their bytes for the hot-reload diff.
+func flattenProxyOutbounds(raw json_util.RawMessage) json_util.RawMessage {
+	var outbounds []any
+	if len(raw) == 0 || json.Unmarshal(raw, &outbounds) != nil || !outboundcompat.FlattenProxyList(outbounds) {
 		return raw
 	}
 	if rewritten, err := json.Marshal(outbounds); err == nil {

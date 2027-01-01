@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,6 +151,28 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(b)
+}
+
+// The probe starts a real core, and 26.12.22 (#7505) refuses the whole batch over one nested outbound.
+func TestBuildBatchTestConfigFlattensNestedOutbounds(t *testing.T) {
+	nested := func(host string) map[string]any {
+		return map[string]any{"servers": []any{map[string]any{"address": host, "port": 1080}}}
+	}
+	items := []*httpBatchItem{{tag: "tested", outbound: map[string]any{"tag": "tested", "protocol": "socks", "settings": nested("a")}}}
+	context := []any{map[string]any{"tag": "hop", "protocol": "http", "settings": nested("b")}}
+
+	var outbounds []struct {
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(buildBatchTestConfig(items, context, []int{61001}).OutboundConfigs, &outbounds); err != nil {
+		t.Fatal(err)
+	}
+	for i, host := range []string{"b", "a"} {
+		want := map[string]any{"address": host, "port": 1080.0}
+		if !reflect.DeepEqual(outbounds[i].Settings, want) {
+			t.Errorf("outbound %d settings = %v, want %v", i, outbounds[i].Settings, want)
+		}
+	}
 }
 
 func TestBuildBatchTestConfig(t *testing.T) {

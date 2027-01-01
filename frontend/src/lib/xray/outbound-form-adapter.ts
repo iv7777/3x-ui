@@ -124,13 +124,21 @@ function sniffingFromWire(raw: unknown): Sniffing {
   };
 }
 
+// xray-core 26.12.22 (#7505) reads only flat settings; a pasted or imported outbound can still
+// nest its server and user, and the flat address wins when both are there.
+function flatProxySettings(raw: Raw, key: 'vnext' | 'servers'): Raw {
+  const { [key]: nested, ...flat } = raw;
+  const server = asArray(nested)[0];
+  if (flat.address != null || server === undefined) return flat;
+  const { users, headers: _ignoredByCore, ...endpoint } = asObject(server);
+  return { ...flat, ...endpoint, ...asObject(asArray(users)[0]) };
+}
+
 function vmessFromWire(raw: Raw): VmessOutboundFormSettings {
-  const vnext = asArray(raw.vnext);
-  const v = asObject(vnext[0]);
-  const u = asObject(asArray(v.users)[0]);
+  const u = flatProxySettings(raw, 'vnext');
   return {
-    address: asString(v.address),
-    port: asPort(v.port, 443),
+    address: asString(u.address),
+    port: asPort(u.port, 443),
     id: asString(u.id),
     security: ((): VmessOutboundFormSettings['security'] => {
       const s = asString(u.security);
@@ -140,22 +148,8 @@ function vmessFromWire(raw: Raw): VmessOutboundFormSettings {
   };
 }
 
-function vlessFromWire(raw: Raw): VlessOutboundFormSettings {
-  let address = asString(raw.address);
-  let port = asPort(raw.port, 443);
-  let id = asString(raw.id);
-  let flow = asString(raw.flow);
-  let encryption = asString(raw.encryption, 'none');
-  const vnext = asArray(raw.vnext);
-  if (vnext.length > 0) {
-    const v = asObject(vnext[0]);
-    const u = asObject(asArray(v.users)[0]);
-    address = asString(v.address);
-    port = asPort(v.port, 443);
-    id = asString(u.id);
-    flow = asString(u.flow);
-    encryption = asString(u.encryption, 'none');
-  }
+function vlessFromWire(wire: Raw): VlessOutboundFormSettings {
+  const raw = flatProxySettings(wire, 'vnext');
   const reverse = asObject(raw.reverse);
   const reverseTag = asString(reverse.tag);
   const reverseSniffing = reverseTag ? sniffingFromWire(reverse.sniffing) : SNIFFING_DEFAULT;
@@ -165,11 +159,11 @@ function vlessFromWire(raw: Raw): VlessOutboundFormSettings {
       ? (savedSeed as number[])
       : [900, 500, 900, 256];
   return {
-    address,
-    port,
-    id,
-    flow,
-    encryption: encryption || 'none',
+    address: asString(raw.address),
+    port: asPort(raw.port, 443),
+    id: asString(raw.id),
+    flow: asString(raw.flow),
+    encryption: asString(raw.encryption, 'none') || 'none',
     reverseTag,
     reverseSniffing,
     testpre: asNumber(raw.testpre, 0),
@@ -178,7 +172,7 @@ function vlessFromWire(raw: Raw): VlessOutboundFormSettings {
 }
 
 function trojanFromWire(raw: Raw): TrojanOutboundFormSettings {
-  const s = asObject(asArray(raw.servers)[0]);
+  const s = flatProxySettings(raw, 'servers');
   return {
     address: asString(s.address),
     port: asPort(s.port, 443),
@@ -187,7 +181,7 @@ function trojanFromWire(raw: Raw): TrojanOutboundFormSettings {
 }
 
 function shadowsocksFromWire(raw: Raw): ShadowsocksOutboundFormSettings {
-  const s = asObject(asArray(raw.servers)[0]);
+  const s = flatProxySettings(raw, 'servers');
   return {
     address: asString(s.address),
     port: asPort(s.port, 443),
@@ -209,13 +203,12 @@ interface SimpleAuthFormSettings {
 }
 
 function simpleAuthFromWire(raw: Raw, defaultPort: number): SimpleAuthFormSettings {
-  const s = asObject(asArray(raw.servers)[0]);
-  const u = asObject(asArray(s.users)[0]);
+  const s = flatProxySettings(raw, 'servers');
   return {
     address: asString(s.address),
     port: asPort(s.port, defaultPort),
-    user: asString(u.user),
-    pass: asString(u.pass),
+    user: asString(s.user),
+    pass: asString(s.pass),
   };
 }
 
@@ -228,7 +221,7 @@ function stringRecordFromWire(raw: unknown): Record<string, string> {
   return out;
 }
 
-// HTTP outbound reuses the SOCKS server/user shape but also carries xray's
+// HTTP outbound reuses the SOCKS endpoint/auth shape but also carries xray's
 // top-level `settings.headers` (HTTPClientConfig.Headers), the CONNECT
 // headers sent to the upstream proxy. xray ignores per-server `headers`,
 // so only the settings-level map round-trips (issue #5519).
@@ -681,15 +674,7 @@ export function rawOutboundToFormValues(raw: RawOutboundRow): OutboundFormValues
 // --- Form values -> wire payload --------------------------------------
 
 function vmessToWire(s: VmessOutboundFormSettings) {
-  return {
-    vnext: [
-      {
-        address: s.address,
-        port: s.port,
-        users: [{ id: s.id, security: s.security }],
-      },
-    ],
-  };
+  return { address: s.address, port: s.port, id: s.id, security: s.security };
 }
 
 function sniffingToWire(s: Sniffing) {
@@ -729,34 +714,27 @@ function vlessToWire(s: VlessOutboundFormSettings) {
 }
 
 function trojanToWire(s: TrojanOutboundFormSettings) {
-  return { servers: [{ address: s.address, port: s.port, password: s.password }] };
+  return { address: s.address, port: s.port, password: s.password };
 }
 
 function shadowsocksToWire(s: ShadowsocksOutboundFormSettings) {
   return {
-    servers: [
-      {
-        address: s.address,
-        port: s.port,
-        password: s.password,
-        method: s.method,
-        uot: s.uot,
-        UoTVersion: s.UoTVersion,
-      },
-    ],
+    address: s.address,
+    port: s.port,
+    password: s.password,
+    method: s.method,
+    uot: s.uot,
+    UoTVersion: s.UoTVersion,
   };
 }
 
-function simpleAuthToWire(s: SimpleAuthFormSettings) {
-  return {
-    servers: [
-      {
-        address: s.address,
-        port: s.port,
-        users: s.user ? [{ user: s.user, pass: s.pass }] : [],
-      },
-    ],
-  };
+function simpleAuthToWire(s: SimpleAuthFormSettings): Raw {
+  const wire: Raw = { address: s.address, port: s.port };
+  if (s.user) {
+    wire.user = s.user;
+    wire.pass = s.pass;
+  }
+  return wire;
 }
 
 function httpToWire(s: HttpOutboundFormSettings): Raw {

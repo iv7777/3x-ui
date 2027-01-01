@@ -281,19 +281,13 @@ func extractOutboundEndpoints(ob map[string]any) []string {
 		}
 	}
 	switch protocol {
-	case "vmess":
-		if vnext, ok := settings["vnext"].([]any); ok {
-			for _, v := range vnext {
-				if vm, ok := v.(map[string]any); ok {
-					addServer(vm["address"], vm["port"])
-				}
-			}
-		}
-	case "vless":
-		if vnext, ok := settings["vnext"].([]any); ok {
-			for _, v := range vnext {
-				if vm, ok := v.(map[string]any); ok {
-					addServer(vm["address"], vm["port"])
+	case "vmess", "vless", "trojan", "shadowsocks", "http", "socks":
+		// A tested outbound can still carry the nested list xray-core 26.12.22 removed (#7505).
+		for _, key := range []string{"vnext", "servers"} {
+			servers, _ := settings[key].([]any)
+			for _, sv := range servers {
+				if sm, ok := sv.(map[string]any); ok {
+					addServer(sm["address"], sm["port"])
 				}
 			}
 		}
@@ -302,14 +296,6 @@ func extractOutboundEndpoints(ob map[string]any) []string {
 		}
 	case "hysteria", "masque":
 		addServer(settings["address"], settings["port"])
-	case "trojan", "shadowsocks", "http", "socks":
-		if servers, ok := settings["servers"].([]any); ok {
-			for _, sv := range servers {
-				if sm, ok := sv.(map[string]any); ok {
-					addServer(sm["address"], sm["port"])
-				}
-			}
-		}
 	case "wireguard":
 		if peers, ok := settings["peers"].([]any); ok {
 			for _, p := range peers {

@@ -38,10 +38,11 @@ inbound's transport and security. Two outbounds are almost always present:
 ```
 
 A **proxy** outbound (VLESS, VMess, Trojan, Shadowsocks) forwards to another
-server — handy for chaining or sending select traffic abroad. Mind the wire
-shapes 3x-ui uses: **VLESS is the flat form** (`address`/`port`/`id`/`flow`/
-`encryption`), **VMess uses `settings.vnext[]`**, and **Trojan/Shadowsocks use
-`settings.servers[]`**. The `streamSettings` must mirror the destination's
+server — handy for chaining or sending select traffic abroad. Every one of them
+uses the **flat settings form**: `address`, `port` and the credentials sit directly
+in `settings`. Xray-core 26.12.22 and later refuse the older nested
+`settings.vnext[]` / `settings.servers[]` lists; the panel converts stored ones
+automatically. The `streamSettings` must mirror the destination's
 [transport and security](/docs/config/transports).
 
 Assemble any outbound below and paste the JSON into **Xray Settings → Outbounds**:

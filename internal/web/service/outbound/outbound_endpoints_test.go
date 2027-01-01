@@ -98,6 +98,8 @@ func TestOutboundEndpointsIPv6DialAddresses(t *testing.T) {
 		{"http", "::1", "::1", false},
 		{"hysteria", "::1", "::1", true},
 		{"masque", "[::1]", "::1", true},
+		{"vmess", "a.example.com", "a.example.com", true},
+		{"trojan", "a.example.com", "a.example.com", true},
 		{"vless", "fe80::1%eth0", "fe80::1%eth0", true},
 		{"vless", "[fe80::1%eth0]", "fe80::1%eth0", true},
 	}

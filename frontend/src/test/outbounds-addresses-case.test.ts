@@ -55,6 +55,15 @@ describe('outboundAddresses', () => {
     expect(outboundAddresses(row('VLESS', vnext))).toEqual(['a.example.com:443']);
   });
 
+  it.each(['vmess', 'trojan', 'shadowsocks', 'socks', 'http'])(
+    'reads the flat server of a %s row',
+    (protocol) => {
+      expect(outboundAddresses(row(protocol, { address: 'g.example.com', port: 443 }))).toEqual([
+        'g.example.com:443',
+      ]);
+    },
+  );
+
   it('returns no bare separator for a vless row that carries no server', () => {
     expect(outboundAddresses(row('VLESS', {}))).toEqual([]);
   });

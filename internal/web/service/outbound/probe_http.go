@@ -21,6 +21,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgnet"
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/outboundcompat"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
@@ -414,6 +415,7 @@ func buildBatchTestConfig(items []*httpBatchItem, allOutbounds []any, ports []in
 		}
 	}
 	outbounds = bridged
+	outboundcompat.FlattenProxyList(outbounds)
 	for _, ob := range outbounds {
 		outbound, ok := ob.(map[string]any)
 		if !ok {

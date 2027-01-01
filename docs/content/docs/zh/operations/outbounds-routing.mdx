@@ -35,10 +35,10 @@ JSON，面板随后会重载 Xray。面板同时还提供**出站连通性测试
 ```
 
 **代理**出站（VLESS、VMess、Trojan、Shadowsocks）会转发到另一台
-服务器——便于进行链式代理或将部分流量发往境外。注意 3x-ui 所使用的各种线路
-结构：**VLESS 采用扁平形式**（`address`/`port`/`id`/`flow`/
-`encryption`），**VMess 使用 `settings.vnext[]`**，而 **Trojan/Shadowsocks 使用
-`settings.servers[]`**。`streamSettings` 必须与目标的
+服务器——便于进行链式代理或将部分流量发往境外。它们全部采用**扁平形式**：
+`address`、`port` 和凭据直接写在 `settings` 中。Xray-core 26.12.22 及更高版本会拒绝
+旧的嵌套列表 `settings.vnext[]` / `settings.servers[]`；面板会自动转换已保存的配置。
+`streamSettings` 必须与目标的
 [传输方式和安全设置](/docs/config/transports)保持一致。
 
 在下方组装任意出站，并将生成的 JSON 粘贴到 **Xray 设置 → Outbounds** 中：

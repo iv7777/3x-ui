@@ -311,18 +311,8 @@ func parseVmess(link string) (*ParseResult, error) {
 		"protocol": "vmess",
 		"tag":      getString(j, "ps", ""),
 		"settings": map[string]any{
-			"vnext": []any{
-				map[string]any{
-					"address": getString(j, "add", ""),
-					"port":    port,
-					"users": []any{
-						map[string]any{
-							"id":       getString(j, "id", ""),
-							"security": scy,
-						},
-					},
-				},
-			},
+			"address": getString(j, "add", ""), "port": port,
+			"id": getString(j, "id", ""), "security": scy,
 		},
 		"streamSettings": stream,
 	}
@@ -429,13 +419,9 @@ func parseTrojan(link string) (*ParseResult, error) {
 	identity := "trojan:" + u.Scheme + "://" + pw + "@" + host + ":" + strconv.Itoa(port) + "?" + canonicalQuery(params)
 
 	ob := Outbound{
-		"protocol": "trojan",
-		"tag":      decodeHash(u.EscapedFragment()),
-		"settings": map[string]any{
-			"servers": []any{
-				map[string]any{"address": host, "port": port, "password": pw},
-			},
-		},
+		"protocol":       "trojan",
+		"tag":            decodeHash(u.EscapedFragment()),
+		"settings":       map[string]any{"address": host, "port": port, "password": pw},
 		"streamSettings": stream,
 	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
@@ -527,13 +513,9 @@ func parseShadowsocks(link string) (*ParseResult, error) {
 	applySecurity(stream, params)
 	applyFinalMask(stream, params)
 	ob := Outbound{
-		"protocol": "shadowsocks",
-		"tag":      remark,
-		"settings": map[string]any{
-			"servers": []any{
-				map[string]any{"address": host, "port": port, "password": pass, "method": method},
-			},
-		},
+		"protocol":       "shadowsocks",
+		"tag":            remark,
+		"settings":       map[string]any{"address": host, "port": port, "password": pass, "method": method},
 		"streamSettings": stream,
 	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil

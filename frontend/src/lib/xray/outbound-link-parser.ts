@@ -579,13 +579,10 @@ export function parseVmessLink(link: string): Raw | null {
       protocol: 'vmess',
       tag: typeof json.ps === 'string' ? json.ps : '',
       settings: {
-        vnext: [
-          {
-            address: json.add ?? '',
-            port,
-            users: [{ id: json.id ?? '', security: userSecurity }],
-          },
-        ],
+        address: json.add ?? '',
+        port,
+        id: json.id ?? '',
+        security: userSecurity,
       },
       streamSettings: stream,
     };
@@ -647,9 +644,7 @@ export function parseTrojanLink(link: string): Raw | null {
   return {
     protocol: 'trojan',
     tag: decodeRemark(url),
-    settings: {
-      servers: [{ address, port, password }],
-    },
+    settings: { address, port, password },
     streamSettings: stream,
   };
 }
@@ -731,9 +726,7 @@ export function parseShadowsocksLink(link: string): Raw | null {
   return {
     protocol: 'shadowsocks',
     tag: remark,
-    settings: {
-      servers: [{ address: host, port, password, method }],
-    },
+    settings: { address: host, port, password, method },
     streamSettings: stream,
   };
 }

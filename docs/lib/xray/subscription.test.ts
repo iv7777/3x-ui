@@ -143,7 +143,7 @@ describe('buildJsonSubscription', () => {
     expect(http).toMatchObject({ listen: '127.0.0.1', protocol: 'http' });
   });
 
-  it('trojan uses servers[] with a password and no method', () => {
+  it('trojan carries a flat password and no method', () => {
     const trojan: SubClient = {
       protocol: 'trojan',
       remark: 'T',
@@ -154,12 +154,15 @@ describe('buildJsonSubscription', () => {
       security: 'tls',
     };
     const cfg = JSON.parse(buildJsonSubscription([trojan]));
-    const server = cfg.outbounds[0].settings.servers[0];
-    expect(server.password).toBe('pw');
-    expect('method' in server).toBe(false);
+    expect(cfg.outbounds[0].settings).toEqual({
+      address: 'b',
+      port: 443,
+      password: 'pw',
+      level: 8,
+    });
   });
 
-  it('shadowsocks servers[] include a method', () => {
+  it('shadowsocks carries a flat method', () => {
     const ss: SubClient = {
       protocol: 'ss',
       remark: 'S',
@@ -170,7 +173,7 @@ describe('buildJsonSubscription', () => {
     };
     const cfg = JSON.parse(buildJsonSubscription([ss]));
     expect(cfg.outbounds[0].protocol).toBe('shadowsocks');
-    expect(cfg.outbounds[0].settings.servers[0].method).toBe('aes-256-gcm');
+    expect(cfg.outbounds[0].settings.method).toBe('aes-256-gcm');
   });
 
   it('emits an array for multiple clients', () => {
