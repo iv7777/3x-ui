@@ -261,11 +261,19 @@ func (r *Remote) learnCaps(ctx context.Context) error {
 	return nil
 }
 
+// SharesFallbacks reports whether the node keeps pushed fallbacks where its own admin edits them.
+func (r *Remote) SharesFallbacks() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Contains(r.nodeCaps, wirecodec.CapSharedFallbacks)
+}
+
 func (r *Remote) FetchTrafficSnapshot(ctx context.Context) (*TrafficSnapshot, error) {
 	snap, err := r.fetchTrafficSnapshot(ctx)
 	if snap != nil {
 		r.mu.RLock()
 		snap.RunsResetZones = slices.Contains(r.nodeCaps, wirecodec.CapResetZone)
+		snap.SharesFallbacks = slices.Contains(r.nodeCaps, wirecodec.CapSharedFallbacks)
 		// The flags came with v3.10.0, which cannot be told from the builds before it; v3.12.0 can.
 		lacksFlags := !slices.Contains(r.nodeCaps, wirecodec.CapTrafficSnapshot)
 		r.mu.RUnlock()

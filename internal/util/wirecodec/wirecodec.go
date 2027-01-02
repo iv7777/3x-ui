@@ -79,11 +79,13 @@ const (
 	CapMasterRouting = "master-routing-v1"
 	// CapResetZone marks a node that runs a pushed reset schedule in the time zone pushed with it.
 	CapResetZone = "reset-zone-v1"
+	// CapSharedFallbacks marks a node that reports the fallbacks set on it, and keeps pushed ones in the same list.
+	CapSharedFallbacks = "shared-fallbacks-v1"
 	// InstanceHeader names the panel process that answered. A cloned server repeats its original's
 	// GUID, so only this tells a second address of one panel from a clone.
 	InstanceHeader = "X-Panel-Instance"
 	// NodeCaps is the full CapsHeader value this build advertises.
-	NodeCaps = CapZstd + "," + CapAmneziaWGKernel + "," + CapPreserveClientTraffic + "," + CapWireguardDevices + "," + CapTrafficSnapshot + "," + CapTrafficSnapshotStructureParts + "," + CapClientDeleteOutcome + "," + CapBoundClientDelete + "," + CapConditionalReplicaRetire + "," + CapScopedInboundRemark + "," + CapDepletionCutoff + "," + CapMasterRouting + "," + CapResetZone + "," + CapProtobuf
+	NodeCaps = CapZstd + "," + CapAmneziaWGKernel + "," + CapPreserveClientTraffic + "," + CapWireguardDevices + "," + CapTrafficSnapshot + "," + CapTrafficSnapshotStructureParts + "," + CapClientDeleteOutcome + "," + CapBoundClientDelete + "," + CapConditionalReplicaRetire + "," + CapScopedInboundRemark + "," + CapDepletionCutoff + "," + CapMasterRouting + "," + CapResetZone + "," + CapSharedFallbacks + "," + CapProtobuf
 
 	// MaxDeleteFenceEmails bounds a scoped reconcile proof on both peers.
 	MaxDeleteFenceEmails = 64

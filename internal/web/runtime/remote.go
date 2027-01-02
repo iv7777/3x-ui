@@ -1805,6 +1805,8 @@ type TrafficSnapshot struct {
 	HeldBackOrigin string
 	// RunsResetZones is a node that would report the time zone of a reset schedule it was given.
 	RunsResetZones bool
+	// SharesFallbacks is a node whose inbounds come with the fallbacks set on it.
+	SharesFallbacks bool
 	// OnlineTree is the node's GUID-keyed online subtree (its own clients under
 	// its panelGuid plus every descendant under theirs). Preferred over the flat
 	// OnlineEmails so the master can attribute deeply nested clients to the real

@@ -41,6 +41,8 @@ type inboundNode struct {
 	oldCatalog bool
 	// oldSchedules is a build that runs every reset schedule by its own clock.
 	oldSchedules bool
+	// sharesFallbacks is a build that reports the fallbacks its own admin set.
+	sharesFallbacks bool
 	// oldFlags is a build without the switches for the subscription and the flow.
 	oldFlags bool
 }

@@ -176,7 +176,7 @@ func (n *syncedNode) tick() {
 		}
 		snap := n.remote.snapshot(stats)
 		snap.ConfigMark = model.ConfigMark{Sequence: n.sequence, Run: n.run}
-		snap.RunsResetZones = !n.remote.oldSchedules
+		snap.RunsResetZones, snap.SharesFallbacks = !n.remote.oldSchedules, n.remote.sharesFallbacks
 		for _, ib := range snap.Inbounds {
 			ib.OriginNodeGuid, ib.LacksFlags = row.ScopedKey(ib.OriginNodeGuid), n.remote.oldFlags
 		}

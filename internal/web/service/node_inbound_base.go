@@ -86,22 +86,23 @@ func loosenInboundBase(ctx context.Context, sent *model.Inbound, nodeID int) err
 	}, nil)
 }
 
-// inboundBaseSources names the report each base of the node was made from, so an unchanged one is not read again.
-func inboundBaseSources(tx *gorm.DB, nodeID int) (map[int]string, error) {
+// inboundBaseSources names the report each base of the node was made from, so an unchanged one is not read again,
+// and the fallbacks it had.
+func inboundBaseSources(tx *gorm.DB, nodeID int) (sources, fallbacks map[int]string, err error) {
 	var rows []model.NodeInboundBase
-	if err := tx.Select("inbound_id", "source").Where("node_id = ?", nodeID).Find(&rows).Error; err != nil {
-		return nil, err
+	if err := tx.Select("inbound_id", "source", "fallbacks").Where("node_id = ?", nodeID).Find(&rows).Error; err != nil {
+		return nil, nil, err
 	}
-	sources := make(map[int]string, len(rows))
+	sources, fallbacks = make(map[int]string, len(rows)), make(map[int]string, len(rows))
 	for i := range rows {
-		sources[rows[i].InboundId] = rows[i].Source
+		sources[rows[i].InboundId], fallbacks[rows[i].InboundId] = rows[i].Source, rows[i].Fallbacks
 	}
-	return sources, nil
+	return sources, fallbacks, nil
 }
 
 // adoptInboundBaseTx makes a node's report the base: the panel's row as pushed, but with the clients the node
 // itself listed, so that one the panel keeps in another version still counts as its own change once it is due.
-func adoptInboundBaseTx(tx *gorm.DB, pushed *model.Inbound, reported, source string, nodeID int, versions *clientVerdicts) error {
+func adoptInboundBaseTx(tx *gorm.DB, pushed *model.Inbound, reported, source, fallbacks string, nodeID int, versions *clientVerdicts) error {
 	clients, err := ParseInboundSettingsClients(reported)
 	if err != nil {
 		return err
@@ -118,6 +119,6 @@ func adoptInboundBaseTx(tx *gorm.DB, pushed *model.Inbound, reported, source str
 	if err != nil {
 		return err
 	}
-	base.InboundId, base.Source = pushed.Id, source
+	base.InboundId, base.Source, base.Fallbacks = pushed.Id, source, fallbacks
 	return saveInboundBaseTx(tx, base)
 }

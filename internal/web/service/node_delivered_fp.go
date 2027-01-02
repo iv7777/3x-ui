@@ -102,6 +102,9 @@ func persistInboundDeliveredFingerprint(ctx context.Context, guard deliveredFing
 		return nil
 	}
 	fp, base := runtime.InboundWireFingerprint(sent, guard.nodeID), deliveredInboundBase(sent, guard.nodeID)
+	if base != nil && guard.remote != nil && guard.remote.SharesFallbacks() {
+		base.Fallbacks = agreedFallbacks(settingsFallbacks(sent.Settings))
+	}
 	if database.ConnectionGeneration() != guard.generation {
 		return context.Canceled
 	}

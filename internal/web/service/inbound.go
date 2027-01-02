@@ -2053,6 +2053,18 @@ func (s *InboundService) AddInboundContext(ctx context.Context, inbound *model.I
 		if err := tx.Omit("ClientStats").Save(inbound).Error; err != nil {
 			return err
 		}
+		if s.FromNodeSync {
+			// The rows name the inbound by the id it has only now.
+			pushed := inbound.Settings
+			if _, err := takePushedFallbacks(tx, inbound); err != nil {
+				return err
+			}
+			if inbound.Settings != pushed {
+				if err := tx.Model(inbound).Update("settings", inbound.Settings).Error; err != nil {
+					return err
+				}
+			}
+		}
 		// Embedded AmneziaWG owns a relay port derived from its local row id.
 		if inbound.NodeID == nil && inbound.Protocol == model.AmneziaWG && !amneziawgKernelMode(inbound) {
 			if self := amneziawgnetSocksSelfConflict(inbound, inbound.Id); self != "" {
@@ -2793,6 +2805,10 @@ func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *mode
 	}
 	if s.FromNodeSync {
 		inbound.Settings, _ = model.SettingsForOtherPanel(inbound.Settings)
+		// The master knows the inbound with its rules, so that is what its push is compared with.
+		if err := reportFallbacks(database.GetDB(), oldInbound); err != nil {
+			return inbound, false, err
+		}
 	}
 	var checkedAgainst model.Inbound
 	mergesChanges := s.FromNodeSync && inbound.NamesChanges
@@ -3000,7 +3016,11 @@ func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *mode
 			return err
 		}
 		if mergesChanges {
-			if same, err := samePushedParts(checkedAgainst, *stored); err != nil {
+			now := *stored
+			if err := reportFallbacks(tx, &now); err != nil {
+				return err
+			}
+			if same, err := samePushedParts(checkedAgainst, now); err != nil {
 				return err
 			} else if !same {
 				return errPushOutrun
@@ -3066,6 +3086,15 @@ func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *mode
 		if err := validateUpdatedInboundClients(inbound.Protocol, ssMethod, newClients, sameProtocolClients, newProtocol); err != nil {
 			return wirecodec.WithInboundConfigRejection(err, wirecodec.InboundValidationFailed)
 		}
+		replacedFallbacks := false
+		if s.FromNodeSync {
+			if replacedFallbacks, err = takePushedFallbacks(tx, inbound); err != nil {
+				return err
+			}
+			if len(settingsFallbacks(inbound.Settings)) == 0 {
+				delete(fields, "fallbacks")
+			}
+		}
 		clearFallbacks := s.ClearIncompatibleFallbacks && !s.FromNodeSync &&
 			!inboundCanHostFallbacksWithDecryption(inbound.Protocol, inbound.StreamSettings, inboundVlessDecrypt)
 		if !clearFallbacks {
@@ -3080,7 +3109,6 @@ func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *mode
 		if conflict != nil {
 			return wirecodec.WithInboundConfigRejection(common.NewError(conflict.String()), wirecodec.InboundPortConflict)
 		}
-		removedFallbacks := false
 		if clearFallbacks {
 			result := tx.Where("master_id = ?", inbound.Id).Delete(&model.InboundFallback{})
 			if result.Error != nil {
@@ -3088,7 +3116,7 @@ func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *mode
 			}
 			// The old runtime config still has those fallbacks. Do not treat this
 			// update as a users-only change based on the now-empty database rows.
-			removedFallbacks = result.RowsAffected > 0
+			replacedFallbacks = result.RowsAffected > 0
 		}
 		if err := s.updateClientTraffics(tx, inbound.Id, storedClients, newClients); err != nil {
 			return err
@@ -3261,7 +3289,7 @@ func (s *InboundService) UpdateInboundContext(ctx context.Context, inbound *mode
 						needRestart = true
 					}
 				}
-				if runtimeSnap != nil && running.Enable && !removedFallbacks {
+				if runtimeSnap != nil && running.Enable && !replacedFallbacks {
 					if running.Protocol == committedInbound.Protocol && running.Protocol != model.TUIC {
 						runningSnap = &runtimeInboundSnapshot{fallbacks: runtimeSnap.fallbacks}
 					} else {
@@ -3500,7 +3528,11 @@ type inboundPushStateRow struct {
 func inboundPushStateSum(tx *gorm.DB, id int) (sum [32]byte) {
 	var rows []inboundPushStateRow
 	if tx.Raw(`SELECT ib.snapshot_revision AS inbound_revision, ci.client_id AS client_id, ci.flow_override AS flow_override, c.snapshot_revision AS client_revision, c.replica_owner_guid AS replica_owner_guid, c.replica_provenance AS replica_provenance, ct.id AS traffic_id, ct.inbound_id AS traffic_inbound_id, ct.enable AS enable, ct.expiry_time AS expiry_time, ct.total AS total, ct.reset AS reset, ct.reset_day AS reset_day, ct.reset_weekday AS reset_weekday, ct.reset_max AS reset_max FROM inbounds ib LEFT JOIN client_inbounds ci ON ci.inbound_id = ib.id LEFT JOIN clients c ON c.id = ci.client_id LEFT JOIN client_traffics ct ON c.email <> '' AND ct.email = c.email WHERE ib.id = ? ORDER BY ci.client_id, ct.id`, id).Scan(&rows).Error == nil && len(rows) > 0 {
-		raw, _ := json.Marshal([2]any{database.ConnectionGeneration(), rows})
+		rules, err := (&FallbackService{}).BuildFallbacksJSON(tx, id)
+		if err != nil {
+			return sum
+		}
+		raw, _ := json.Marshal([]any{database.ConnectionGeneration(), rows, rules})
 		return sha256.Sum256(raw)
 	}
 	return sum
@@ -3790,13 +3822,19 @@ func withFallbacksWhere(built *model.Inbound, keep func(rule map[string]any) boo
 }
 
 // buildInboundAsHeld is the push of inbound as its node has it: a rule the node does not report is not there, and
-// stays a difference until it is.
-func (s *InboundService) buildInboundAsHeld(tx *gorm.DB, inbound *model.Inbound, reported string) (*model.Inbound, error) {
+// stays a difference until it is. A node that shares its fallbacks reports all of them, one unknown here too.
+func (s *InboundService) buildInboundAsHeld(tx *gorm.DB, inbound *model.Inbound, reported string, shared bool) (*model.Inbound, error) {
 	built, _, err := s.buildInboundForNode(tx, inbound)
 	if err != nil {
 		return nil, err
 	}
 	held := settingsFallbacks(reported)
+	if shared {
+		if agreedFallbacks(held) == agreedFallbacks(settingsFallbacks(built.Settings)) {
+			return built, nil
+		}
+		return withFallbacks(built, held)
+	}
 	return withFallbacksWhere(built, func(rule map[string]any) bool {
 		return slices.ContainsFunc(held, func(r map[string]any) bool { return reflect.DeepEqual(r, rule) })
 	})

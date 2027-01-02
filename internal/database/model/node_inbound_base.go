@@ -12,6 +12,8 @@ type NodeInboundBase struct {
 	// OwnParts digests what this panel itself had then, without what it changes on its own: "" is the inbound, the
 	// rest its clients. Fields and Clients are what the node has, which may differ from it for good.
 	OwnParts map[string]string `gorm:"serializer:json;type:text"`
+	// Fallbacks are the rules the node last had, as a JSON list; empty while it does not share its own.
+	Fallbacks string `gorm:"type:text;not null;default:''"`
 }
 
 func (NodeInboundBase) TableName() string { return "node_inbound_bases" }

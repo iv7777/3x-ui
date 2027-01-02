@@ -1973,11 +1973,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		// Every pass below walks a central inbound's clients once per snapshot entry that
 		// resolves to it, so only the first such entry is merged; repeats are dropped.
 		mergedCentral := make(map[int]struct{}, len(central))
-		fallbackHosts, err := s.fallbackService.hostsOnNode(tx, nodeID)
-		if err != nil {
-			return false, err
-		}
-
 		var reportedLinks []model.NodeInboundLink
 		snapTags := make(map[string]struct{}, len(snap.Inbounds))
 		for _, snapIb := range snap.Inbounds {
@@ -2198,9 +2193,6 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			}
 			if deduped, changed := dedupeSettingsClientsCached(adoptedSettings, &settingsCache); changed {
 				adoptedSettings = deduped
-			}
-			if _, managed := fallbackHosts[c.Id]; managed {
-				adoptedSettings = model.SettingsWithoutFallbacks(adoptedSettings)
 			}
 			updates := foldInboundCounters(c, snapIb)
 			if updates == nil {
@@ -2784,9 +2776,46 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 		if err != nil {
 			return false, err
 		}
-		baseSources, err := inboundBaseSources(tx, nodeID)
+		baseSources, agreed, err := inboundBaseSources(tx, nodeID)
 		if err != nil {
 			return false, err
+		}
+		fallbackHosts, err := s.fallbackService.hostsOnNode(tx, nodeID)
+		if err != nil {
+			return false, err
+		}
+		reportedInbounds := make(map[int]*model.Inbound, len(snap.Inbounds))
+		for _, snapIb := range snap.Inbounds {
+			if snapIb != nil && tagToCentral[snapIb.Tag] != nil {
+				c := tagToCentral[snapIb.Tag]
+				reportedInbounds[c.Id] = reportedInbound(c, snapIb)
+			}
+		}
+		// Every new inbound has its row by now, so a rule can name one of the same report.
+		changedFallbacks := make(map[int]bool)
+		for _, snapIb := range snap.Inbounds {
+			if snapIb == nil || tagToCentral[snapIb.Tag] == nil {
+				continue
+			}
+			c := tagToCentral[snapIb.Tag]
+			p, adopt := pendingAdopts[c.Id]
+			if _, degraded := degradedInbounds[c.Id]; !adopt || degraded {
+				continue
+			}
+			_, inRows := fallbackHosts[c.Id]
+			if sharesFallbacks(&nodeRow, snap, snapIb) {
+				var changed, owed bool
+				if changed, inRows, owed, err = adoptFallbacks(tx, c, snapIb, agreed[c.Id], reportedInbounds); err != nil {
+					return false, err
+				}
+				// What was pushed once is not there if the node is owed it again.
+				changedFallbacks[c.Id] = changed || owed
+				structuralChange, owesConfig = structuralChange || changed, owesConfig || owed
+			}
+			if inRows {
+				p.wireSettings = model.SettingsWithoutFallbacks(p.wireSettings)
+				pendingAdopts[c.Id] = p
+			}
 		}
 		detached := make(map[int]struct{})
 		// What the node has of a client that waits for a move is judged later; pushing the old state over it
@@ -2877,7 +2906,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				updates["settings"] = adoptedSettings
 			}
 			var linkResult nodeInboundSyncResult
-			wireChanged := gives || liftChanged || c.Settings != p.wireSettings || adoptedWireConfigChanged(c, snapIb)
+			wireChanged := gives || liftChanged || changedFallbacks[c.Id] || c.Settings != p.wireSettings || adoptedWireConfigChanged(c, snapIb)
 			reported, hasRaw := rawSettings[snapIb]
 			if !hasRaw {
 				reported = snapIb.Settings
@@ -2886,6 +2915,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 			if owesConfig = owesConfig || gives; gives {
 				p.wireSettings = cmp.Or(listedThere[snapIb], reported)
 			}
+			shared := sharesFallbacks(&nodeRow, snap, snapIb)
 			var seededFP string
 			var wireForMemory *model.Inbound
 			rejected, err := withMergeSavepoint(tx, func() error {
@@ -2909,7 +2939,7 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 				}
 				if adopt && !dirty && !justPushed && !rejoins && (isNew || c.NodeDeliveredFp == "" || wireChanged) {
 					wireIb := adoptedWireInboundForRow(c, snapIb, p.wireSettings, isNew)
-					if built, bErr := s.buildInboundAsHeld(tx, wireIb, reported); bErr == nil {
+					if built, bErr := s.buildInboundAsHeld(tx, wireIb, reported, shared); bErr == nil {
 						wireForMemory = built
 						fp := runtime.InboundWireFingerprint(built, nodeID)
 						if fp != "" && fp != c.NodeDeliveredFp {
@@ -2924,14 +2954,22 @@ func (s *InboundService) setRemoteTrafficObserved(ctx context.Context, nodeID in
 					return nil
 				}
 				source := runtime.InboundWireFingerprint(adoptedWireInboundForRow(c, snapIb, reported, isNew), nodeID) + verdicts.mark()
+				had := ""
+				if snap.SharesFallbacks {
+					had = agreed[c.Id]
+				}
+				if shared {
+					had = agreedFallbacks(settingsFallbacks(reported))
+					source += "+fallbacks"
+				}
 				if source == baseSources[c.Id] {
 					return nil
 				}
-				pushed, err := s.buildInboundAsHeld(tx, adoptedWireInboundForRow(c, snapIb, adoptedSettings, isNew), reported)
+				pushed, err := s.buildInboundAsHeld(tx, adoptedWireInboundForRow(c, snapIb, adoptedSettings, isNew), reported, shared)
 				if err != nil {
 					return err
 				}
-				return adoptInboundBaseTx(tx, pushed, reported, source, nodeID, verdicts)
+				return adoptInboundBaseTx(tx, pushed, reported, source, had, nodeID, verdicts)
 			})
 			if err != nil {
 				return false, err

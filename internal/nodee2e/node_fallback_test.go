@@ -67,19 +67,15 @@ func httpStatus(port int, path string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-func fallbackDestsOf(ib inboundView) []string {
-	raw := ib.Settings
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		raw = json.RawMessage(text)
-	}
-	var settings struct {
-		Fallbacks []struct{ Dest string }
-	}
-	_ = json.Unmarshal(raw, &settings)
+// fallbackDestsOf lists where the rules in the panel's own list lead.
+func fallbackDestsOf(p *panel, port int) []string {
 	dests := []string{}
-	for _, fallback := range settings.Fallbacks {
-		dests = append(dests, fallback.Dest)
+	for _, rule := range fallbackRules(p, port) {
+		_, to, _ := strings.Cut(rule, ">")
+		if linked, ok := strings.CutPrefix(to, "#"); ok {
+			to = "127.0.0.1:" + linked
+		}
+		dests = append(dests, to)
 	}
 	return dests
 }
@@ -115,7 +111,7 @@ func TestNodeFallsBackToTheInboundsItServes(t *testing.T) {
 		eventually(t, 2*settleTimeout, what, func() (bool, string) {
 			there, _ := node.inboundOnPort(hostPort)
 			status, err := httpStatus(hostPort, "/")
-			got := fallbackDestsOf(there)
+			got := fallbackDestsOf(node, hostPort)
 			return fmt.Sprint(got) == fmt.Sprint(dests) && err == nil && status >= 400 && len(there.emails()) == 1,
 				fmt.Sprintf("dests=%v status=%d err=%v clients=%v", got, status, err, there.emails())
 		})
@@ -139,13 +135,14 @@ func TestNodeFallsBackToTheInboundsItServes(t *testing.T) {
 
 	there, _ := node.inboundOnPort(hostPort)
 	setFallbacks(master, id(hostPort))
+	waitNothingPending(t, master)
 	setFallbacks(node, there.Id, own)
 	host["remark"] = "edited"
 	master.call(http.MethodPost, fmt.Sprintf("/panel/api/inbounds/update/%d", id(hostPort)), host)
 	eventually(t, 2*settleTimeout, "the node's own web server behind the host", func() (bool, string) {
 		there, _ := node.inboundOnPort(hostPort)
 		status, err := httpStatus(hostPort, "/")
-		return status == http.StatusTeapot && there.Remark == "edited" && len(fallbackDestsOf(there)) == 0,
-			fmt.Sprintf("status=%d err=%v remark=%q dests=%v", status, err, there.Remark, fallbackDestsOf(there))
+		return status == http.StatusTeapot && there.Remark == "edited" && fmt.Sprint(fallbackDestsOf(master, hostPort)) == fmt.Sprint(fallbackDestsOf(node, hostPort)),
+			fmt.Sprintf("status=%d err=%v remark=%q dests=%v", status, err, there.Remark, fallbackDestsOf(master, hostPort))
 	})
 }

@@ -115,7 +115,11 @@ func nodeTrafficSnapshotPart(db *gorm.DB, dbGen uint64, guid string, userID, inb
 			}
 			return err
 		}
-		expected, tokErr := snapshotInboundPartToken(dbGen, guid, userID, ib.Id, ib.SnapshotRevision)
+		revisions := map[int]string{ib.Id: ib.SnapshotRevision}
+		if err := fallbackRevisions(tx, revisions); err != nil {
+			return err
+		}
+		expected, tokErr := snapshotInboundPartToken(dbGen, guid, userID, ib.Id, revisions[ib.Id])
 		if tokErr != nil {
 			return tokErr
 		}
@@ -123,6 +127,9 @@ func nodeTrafficSnapshotPart(db *gorm.DB, dbGen uint64, guid string, userID, inb
 			return ErrSnapshotPartStale
 		}
 		stripSnapshotCounters(&ib)
+		if err := reportFallbacks(tx, &ib); err != nil {
+			return err
+		}
 		return nameInboundServers(tx, guid, &ib)
 	})
 	if diagnostic != nil {
@@ -219,6 +226,13 @@ func nodeTrafficSnapshotWithGen(db *gorm.DB, dbGen uint64, userID int, knownRevi
 			Where("ib.user_id = ?", userID).Order("ib.id").Scan(&inboundRows).Error; err != nil {
 			return err
 		}
+		revisions := make(map[int]string, len(inboundRows))
+		for _, row := range inboundRows {
+			revisions[row.ID] = row.SnapshotRevision
+		}
+		if err := fallbackRevisions(tx, revisions); err != nil {
+			return err
+		}
 		tokens := make([]string, 0, len(inboundRows))
 		for _, row := range inboundRows {
 			tokens = append(tokens, row.MembershipRevision)
@@ -253,7 +267,7 @@ func nodeTrafficSnapshotWithGen(db *gorm.DB, dbGen uint64, userID int, knownRevi
 		}
 		for _, v := range inboundRows {
 			result.InboundTraffic = append(result.InboundTraffic, runtime.NodeInboundTraffic{ID: v.ID, Up: v.Up, Down: v.Down, CounterEpoch: v.CounterEpoch})
-			if err := encoder.Encode(snapshotInboundVersion{ID: v.ID, SnapshotRevision: v.SnapshotRevision}); err != nil {
+			if err := encoder.Encode(snapshotInboundVersion{ID: v.ID, SnapshotRevision: revisions[v.ID]}); err != nil {
 				return err
 			}
 		}
@@ -307,7 +321,7 @@ func nodeTrafficSnapshotWithGen(db *gorm.DB, dbGen uint64, userID int, knownRevi
 			if opts.structureMode == runtime.SnapshotStructureModePartsV1 && len(inboundRows) > 0 {
 				refs := make([]runtime.NodeSnapshotInboundRef, 0, len(inboundRows))
 				for _, row := range inboundRows {
-					token, tokErr := snapshotInboundPartToken(dbGen, guid, userID, row.ID, row.SnapshotRevision)
+					token, tokErr := snapshotInboundPartToken(dbGen, guid, userID, row.ID, revisions[row.ID])
 					if tokErr != nil {
 						return tokErr
 					}
@@ -323,6 +337,9 @@ func nodeTrafficSnapshotWithGen(db *gorm.DB, dbGen uint64, userID int, knownRevi
 					stripSnapshotCounters(ib)
 				}
 				if err := nameInboundServers(tx, guid, structure.Inbounds...); err != nil {
+					return err
+				}
+				if err := reportFallbacks(tx, structure.Inbounds...); err != nil {
 					return err
 				}
 			}

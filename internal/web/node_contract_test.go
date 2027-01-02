@@ -604,6 +604,45 @@ func TestMasterNodeContract(t *testing.T) {
 					}
 					return nil
 				}, nil},
+				{"the master reads the fallbacks set on the node", []string{"SharesFallbacks", "FetchTrafficSnapshot", "FetchInbounds"}, func() error {
+					row, _ := nodeRow(t, contractTag)
+					host := model.Inbound{
+						UserId: row.UserId, Tag: contractTag + "-rules", Port: row.Port + 11, Protocol: model.VLESS,
+						Settings: `{"clients":[],"decryption":"none"}`, StreamSettings: `{"network":"tcp","security":"tls"}`,
+					}
+					if err := database.GetDB().Create(&host).Error; err != nil {
+						return err
+					}
+					defer database.GetDB().Delete(&host)
+					if err := (&service.FallbackService{}).SetByMaster(host.Id, []service.FallbackInput{{ChildId: row.Id, Path: "/x"}}); err != nil {
+						return err
+					}
+					defer database.GetDB().Where("master_id = ?", host.Id).Delete(&model.InboundFallback{})
+					snapshot, err := master.FetchTrafficSnapshot(ctx)
+					if err != nil {
+						return err
+					}
+					listed, err := master.FetchInbounds(ctx)
+					if err != nil {
+						return err
+					}
+					at := slices.IndexFunc(snapshot.Inbounds, func(ib *model.Inbound) bool { return ib.Id == host.Id })
+					if at < 0 || listed[host.Id] == nil || !snapshot.SharesFallbacks || !master.SharesFallbacks() {
+						return fmt.Errorf("the host is at %d of the snapshot, shared %t", at, snapshot.SharesFallbacks)
+					}
+					for from, settings := range map[string]string{"snapshot": snapshot.Inbounds[at].Settings, "list": listed[host.Id].Settings} {
+						var got struct {
+							Fallbacks []struct{ Dest, Path string }
+						}
+						if err := json.Unmarshal([]byte(settings), &got); err != nil {
+							return err
+						}
+						if want := fmt.Sprintf("[{127.0.0.1:%d /x}]", row.Port); fmt.Sprint(got.Fallbacks) != want {
+							return fmt.Errorf("the %s has the fallbacks %v, want %s", from, got.Fallbacks, want)
+						}
+					}
+					return nil
+				}, nil},
 				{"PushGlobalClientTraffics is accepted", []string{"PushGlobalClientTraffics"}, func() error {
 					return master.PushGlobalClientTraffics(ctx, "master-guid", []*xray.ClientTraffic{{Email: "c0", Up: 1, Down: 2}})
 				}, nil},

@@ -75,9 +75,7 @@ func (s *FallbackService) SetByMaster(masterId int, items []FallbackInput) error
 		if err := checkFallbackTargets(tx, &master, items); err != nil {
 			return err
 		}
-		if err := tx.Where("master_id = ?", masterId).Delete(&model.InboundFallback{}).Error; err != nil {
-			return err
-		}
+		rows := make([]model.InboundFallback, 0, len(items))
 		for i, c := range items {
 			childId := c.ChildId
 			if childId == masterId {
@@ -86,22 +84,12 @@ func (s *FallbackService) SetByMaster(masterId int, items []FallbackInput) error
 			if childId <= 0 && strings.TrimSpace(c.Dest) == "" {
 				continue
 			}
-			row := model.InboundFallback{
-				MasterId:  masterId,
-				ChildId:   childId,
-				Name:      c.Name,
-				Alpn:      c.Alpn,
-				Path:      c.Path,
-				Dest:      c.Dest,
-				Xver:      c.Xver,
-				SortOrder: c.SortOrder,
-			}
-			if row.SortOrder == 0 {
-				row.SortOrder = i
-			}
-			if err := tx.Create(&row).Error; err != nil {
-				return err
-			}
+			rows = append(rows, model.InboundFallback{
+				ChildId: childId, Name: c.Name, Alpn: c.Alpn, Path: c.Path, Dest: c.Dest, Xver: c.Xver, SortOrder: cmp.Or(c.SortOrder, i),
+			})
+		}
+		if err := replaceFallbacks(tx, masterId, rows); err != nil {
+			return err
 		}
 		built, err := s.BuildFallbacksJSON(tx, masterId)
 		if err != nil {
@@ -203,63 +191,16 @@ func (s *FallbackService) buildFallbacks(tx *gorm.DB, masterId int) (all []map[s
 	if tx == nil {
 		tx = database.GetDB()
 	}
-	var rows []model.InboundFallback
-	if err := tx.Where("master_id = ?", masterId).
-		Order("sort_order ASC, id ASC").
-		Find(&rows).Error; err != nil {
+	rules, err := resolveFallbacks(tx, []int{masterId}, nil)
+	if err != nil || len(rules[masterId]) == 0 {
 		return nil, nil, err
 	}
-	if len(rows) == 0 {
-		return nil, nil, nil
-	}
-
-	childIds := make([]int, 0, len(rows))
-	for i := range rows {
-		childIds = append(childIds, rows[i].ChildId)
-	}
-	var children []model.Inbound
-	if err := tx.Where("id IN ?", childIds).Find(&children).Error; err != nil {
-		return nil, nil, err
-	}
-	byId := make(map[int]*model.Inbound, len(children))
-	for i := range children {
-		byId[children[i].Id] = &children[i]
-	}
-
-	all = make([]map[string]any, 0, len(rows))
-	for _, r := range rows {
-		dest := strings.TrimSpace(r.Dest)
-		xver := r.Xver
-		if dest == "" {
-			child, ok := byId[r.ChildId]
-			if !ok {
-				continue
-			}
-			if dest = fallbackDest(child); !child.Enable {
-				idle = append(idle, dest)
-			}
-			// A child that accepts PROXY protocol rejects a fallback without the header (#6835);
-			// deriving it here keeps the row right through either order of toggling.
-			if xver == 0 && acceptsProxyProtocol(child.StreamSettings) {
-				xver = 1
-			}
+	all = make([]map[string]any, 0, len(rules[masterId]))
+	for _, rule := range rules[masterId] {
+		all = append(all, rule.entry)
+		if rule.idle {
+			idle = append(idle, ruleDest(rule.entry))
 		}
-		entry := map[string]any{
-			"dest": dest,
-		}
-		if r.Name != "" {
-			entry["name"] = r.Name
-		}
-		if r.Alpn != "" {
-			entry["alpn"] = r.Alpn
-		}
-		if r.Path != "" {
-			entry["path"] = r.Path
-		}
-		if xver > 0 {
-			entry["xver"] = xver
-		}
-		all = append(all, entry)
 	}
 	return all, idle, nil
 }
