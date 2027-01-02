@@ -28,6 +28,12 @@ func TestSharedClientHasOneVersionOnAllItsServers(t *testing.T) {
 			adoptNodeInbound(t, master, node, ports[i], 1)
 		}
 	}
+	// A master gives adopted inbounds its reset zone when it starts and every quarter of an hour. That push
+	// belongs here, not among the edits below.
+	for _, master := range []*panel{first, second} {
+		master.stop()
+		master.start()
+	}
 	quiet := func() (bool, string) {
 		for _, master := range []*panel{first, second} {
 			if state := string(master.call(http.MethodGet, "/panel/api/nodes/list", nil)); strings.Contains(state, `"configDirty":true`) {
