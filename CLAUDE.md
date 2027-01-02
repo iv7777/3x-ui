@@ -87,8 +87,10 @@ file locations when it can answer in one hop.
 ## Branches (this fork, iv7777/3x-ui)
 - `main` mirrors MHSanaei/3x-ui and is never committed to. `dev` takes every new
   commit (CI + rolling `dev-latest` pre-release). `my-branch` is the release line:
-  fast-forward it from `dev`, then tag `vX.Y.Z` (bump `internal/config/version`)
-  for an official release.
+  fast-forward it from `dev`. For an official release, bump `internal/config/version`
+  in a commit named exactly `chore(release): vX.Y.Z`; once that reaches `my-branch`,
+  `tag-release.yml` tags it and publishes. That push IS the release: CI skips a
+  version-only commit, so have CI green on its parent first. Never push the tag too.
 
 ## Hard rules (non-negotiable)
 - Correct fix over small fix. Find the root cause and fix it the right way, however

@@ -20,6 +20,7 @@ on:
       - "scripts/lib/ip-ssl.sh"
       - "scripts/sync-ip-ssl-helpers.sh"
       - "scripts/test/**"
+      - ".github/scripts/**"
       - "scripts/mutation_buckets.py"
       - "scripts/report_guard.py"
       - ".github/mutation/**"
@@ -45,6 +46,7 @@ on:
       - "scripts/lib/ip-ssl.sh"
       - "scripts/sync-ip-ssl-helpers.sh"
       - "scripts/test/**"
+      - ".github/scripts/**"
       - "scripts/mutation_buckets.py"
       - "scripts/report_guard.py"
       - ".github/mutation/**"
@@ -1490,7 +1492,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck socat
       - name: shellcheck
         run: |
-          shellcheck --severity=style DockerInit.sh DockerEntrypoint.sh deploy/test/smoke-noninteractive.sh deploy/test/installer-panel-port.sh
+          shellcheck --severity=style DockerInit.sh DockerEntrypoint.sh deploy/test/smoke-noninteractive.sh deploy/test/installer-panel-port.sh .github/scripts/create-release-tag.sh scripts/test/release-tag-test.sh
           shellcheck --severity=error install.sh update.sh x-ui.sh
           shellcheck --severity=style -e SC1091 scripts/lib/ip-ssl.sh scripts/sync-ip-ssl-helpers.sh scripts/test/ip-ssl-*.sh scripts/install-postgres-maintenance.sh scripts/test/postgres-maintenance-systemd.sh scripts/test/postgres-maintenance-menu-test.sh
       - name: IP certificate and PostgreSQL maintenance shell regressions
@@ -1510,6 +1512,8 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/acme-3.1.5.sh" https://raw.githubusercontent.com/acmesh-official/acme.sh/d5fc938d80e266dba3239f54cf4665432f17c00b/acme.sh
           curl -fsSLo "$RUNNER_TEMP/acme-3.1.6.sh" https://raw.githubusercontent.com/acmesh-official/acme.sh/807da6498377ee5e0cf43a78091f46f12dc59a89/acme.sh
           bash scripts/test/ip-ssl-acme-lifecycle-test.sh "$RUNNER_TEMP/acme-3.1.5.sh" "$RUNNER_TEMP/acme-3.1.6.sh"
+      - name: Release tag script
+        run: bash scripts/test/release-tag-test.sh
       - name: Installer panel port regression tests
         run: bash deploy/test/installer-panel-port.sh
 

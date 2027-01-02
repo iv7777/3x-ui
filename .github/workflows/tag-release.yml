@@ -1,0 +1,47 @@
+name: Tag release
+
+# Publishes the version a "chore(release): vX.Y.Z" commit brings to my-branch.
+# Any other change of the version file, such as a merge of upstream, is left alone.
+on:
+  push:
+    branches:
+      - my-branch
+    paths:
+      - "internal/config/version"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag and start the release builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Create the tag
+        id: tag
+        env:
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          tag="$(.github/scripts/create-release-tag.sh)"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      # A tag pushed with GITHUB_TOKEN starts no workflow by itself; a dispatch does.
+      - name: Start the release and Docker builds
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh workflow run release.yml --ref "${TAG}"
+          gh workflow run docker.yml --ref "${TAG}"
