@@ -355,3 +355,36 @@ func TestNodeTakesANewInboundWithItsFallbacks(t *testing.T) {
 	}
 	assertFallbackDests(t, "the stored inbound", made.Settings)
 }
+
+// Nodes of v3.11.0 and v3.13.5 kept pushed rules in the settings alone, where the admin did not see them.
+func TestRulesKeptInTheSettingsAreListed(t *testing.T) {
+	for _, tc := range []struct{ name, raw, listed string }{
+		{"rules the list can hold", `{"dest":"127.0.0.1:31202","path":"/a"},{"dest":"1.1.1.1:80"}`, "/a>#child|>1.1.1.1:80"},
+		{"a rule it has no field for", `{"dest":8080}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, child := nodePanel(t)
+			settings := `{"clients":[],"decryption":"none","fallbacks":[` + tc.raw + `]}`
+			if err := database.GetDB().Model(host).Update("settings", settings).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := database.GetDB().Model(child).Update("remark", "child").Error; err != nil {
+				t.Fatal(err)
+			}
+			if got := storedRules(t, host.Id); got != tc.listed {
+				t.Errorf("the list shows %q, want %q", got, tc.listed)
+			}
+			// Saving an empty list removes what it showed, and nothing it did not show.
+			if err := (&FallbackService{}).SetByMaster(host.Id, nil); err != nil {
+				t.Fatal(err)
+			}
+			var stored model.Inbound
+			if err := database.GetDB().First(&stored, host.Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if removed := len(settingsFallbacks(stored.Settings)) == 0; removed != (tc.listed != "") {
+				t.Errorf("after an empty list was saved the settings are %s", stored.Settings)
+			}
+		})
+	}
+}

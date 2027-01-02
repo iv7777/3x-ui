@@ -30,17 +30,22 @@ type FallbackInput struct {
 	SortOrder int    `json:"sortOrder"`
 }
 
-// GetByMaster returns every fallback rule attached to the master inbound.
+// GetByMaster returns every fallback rule of the master inbound, those that only its settings hold too.
 func (s *FallbackService) GetByMaster(masterId int) ([]model.InboundFallback, error) {
 	var rows []model.InboundFallback
 	err := database.GetDB().
 		Where("master_id = ?", masterId).
 		Order("sort_order ASC, id ASC").
 		Find(&rows).Error
-	if err != nil {
+	if err != nil || len(rows) > 0 {
+		return rows, err
+	}
+	var master model.Inbound
+	if err := database.GetDB().Where("id = ?", masterId).Limit(1).Find(&master).Error; err != nil {
 		return nil, err
 	}
-	return rows, nil
+	shown, err := settingsRules(database.GetDB(), &master)
+	return append(rows, shown...), err
 }
 
 // GetParentForChild finds the first fallback rule that points at childId.
@@ -87,6 +92,14 @@ func (s *FallbackService) SetByMaster(masterId int, items []FallbackInput) error
 			rows = append(rows, model.InboundFallback{
 				ChildId: childId, Name: c.Name, Alpn: c.Alpn, Path: c.Path, Dest: c.Dest, Xver: c.Xver, SortOrder: cmp.Or(c.SortOrder, i),
 			})
+		}
+		if shown, err := settingsRules(tx, &master); err != nil {
+			return err
+		} else if len(shown) > 0 {
+			// The saved list includes what it showed of these; left there, they would outlive their removal.
+			if err := tx.Model(&master).Update("settings", model.SettingsWithoutFallbacks(master.Settings)).Error; err != nil {
+				return err
+			}
 		}
 		if err := replaceFallbacks(tx, masterId, rows); err != nil {
 			return err

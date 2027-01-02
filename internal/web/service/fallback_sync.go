@@ -175,6 +175,29 @@ func fallbackSiblings(tx *gorm.DB, host *model.Inbound, reported map[int]*model.
 	}), nil
 }
 
+// settingsRules are the rules in the settings of host as rows, or none if rows cannot hold them all.
+func settingsRules(tx *gorm.DB, host *model.Inbound) ([]model.InboundFallback, error) {
+	list := settingsFallbacks(host.Settings)
+	if len(list) == 0 || !inboundCanHostFallbacks(host) {
+		return nil, nil
+	}
+	siblings, err := fallbackSiblings(tx, host, nil)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]model.InboundFallback, 0, len(list))
+	for i, entry := range list {
+		row, ok := fallbackRowOf(entry)
+		if !ok {
+			return nil, nil
+		}
+		row = linkFallback(row, siblings)
+		row.MasterId, row.SortOrder = host.Id, i
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
 // takeFallbacks makes list the rules of host, with the rows in keep behind them. A list that rows cannot hold stays
 // in the settings: inRows is false then, as for an empty one.
 func takeFallbacks(tx *gorm.DB, host *model.Inbound, list []map[string]any, keep []fallbackRule, reported map[int]*model.Inbound) (changed, inRows bool, err error) {

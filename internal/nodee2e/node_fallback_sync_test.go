@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -142,8 +143,8 @@ func TestFallbackRulesEditedWhileApart(t *testing.T) {
 	both("the edit that only the node has", "theirs", "/node>1.1.1.1:80")
 }
 
-// Panels of v3.11.3 kept pushed rules in the node's list too, and told each other of them in a field of their own. Its
-// node knows nothing of a rule the newer master sends, and runs the old one until it is updated.
+// An older node may keep pushed rules in the settings of the inbound alone, where its list does not show them, or
+// take in no rule of a newer master. Either way both lists are the same once it is updated.
 func TestFallbackRulesAfterAnUpgrade(t *testing.T) {
 	bin, old := panelBinary(t), os.Getenv("XUI_NODE_E2E_OLD_BINARY")
 	if old == "" {
@@ -162,14 +163,24 @@ func TestFallbackRulesAfterAnUpgrade(t *testing.T) {
 			return slices.Equal(here, want) && slices.Equal(there, want), fmt.Sprintf("master=%v node=%v want=%v", here, there, want)
 		})
 	}
+	var hosts []map[string]any
 	for i, port := range ports {
 		host := vlessInbound(fmt.Sprintf("host-%d", i), port, &nodeID)
 		host["streamSettings"] = selfSignedTLSStream(t)
 		master.call(http.MethodPost, "/panel/api/inbounds/add", host)
+		hosts = append(hosts, host)
 	}
-	for _, port := range ports {
+	for i, port := range ports {
 		setFallbackRules(master, port, rule("/old"))
-		both("the rule on the old panels", port, "/old>1.1.1.1:80")
+		// Some versions send the rules only along with an edit of the inbound.
+		hosts[i]["remark"] = fmt.Sprintf("renamed-%d", i)
+		there, _ := master.inboundOnPort(port)
+		master.call(http.MethodPost, fmt.Sprintf("/panel/api/inbounds/update/%d", there.Id), hosts[i])
+		eventually(t, 2*settleTimeout, "the rule on the old node", func() (bool, string) {
+			rules := fallbackRules(node, port)
+			served, _ := node.inboundOnPort(port)
+			return len(rules) == 1 || strings.Contains(string(served.Settings), "/old"), fmt.Sprint(rules)
+		})
 	}
 	waitNothingPending(t, master)
 
@@ -184,6 +195,10 @@ func TestFallbackRulesAfterAnUpgrade(t *testing.T) {
 	both("the rule the old node did not take in", ports[0], "/new>1.1.1.1:80")
 	both("the rule nobody touched", ports[1], "/old>1.1.1.1:80")
 	waitNothingPending(t, master)
+	// An edit on the node counts from the first sync on; before it, the list of the master wins.
+	marker := freePort(t)
+	node.call(http.MethodPost, "/panel/api/inbounds/add", vlessInbound("marker", marker, nil))
+	adoptedOnPort(t, master, marker)
 	for _, port := range ports {
 		setFallbackRules(node, port, rule("/there"))
 		both("an edit on the updated node", port, "/there>1.1.1.1:80")
